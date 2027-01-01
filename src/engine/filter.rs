@@ -62,18 +62,19 @@ pub fn allows(mode: u64, level: u64) -> bool {
 }
 
 /// The levels to tell the backend this server hosts: every map in [`MAPS`]
-/// except the excluded ones. Empty when no map is excluded, so the backend
-/// keeps treating the server as able to host any level.
+/// and every custom map with a usable file, except the excluded ones. Empty
+/// when there is neither a custom map nor an exclusion, so the backend keeps
+/// treating the server as able to host any level.
 pub fn installed_levels() -> Vec<u64> {
-    let Some(f) = FILTER.get() else { return Vec::new() };
-    levels_without(&f.exclude_maps)
+    let excluded = FILTER.get().map_or(&[][..], |f| &f.exclude_maps);
+    levels_without(excluded, &super::map_file::custom_levels())
 }
 
-fn levels_without(excluded: &[u64]) -> Vec<u64> {
-    if excluded.is_empty() {
+fn levels_without(excluded: &[u64], custom: &[u64]) -> Vec<u64> {
+    if excluded.is_empty() && custom.is_empty() {
         return Vec::new();
     }
-    MAPS.iter().map(|(n, _)| symbol(n)).filter(|l| !excluded.contains(l)).collect()
+    MAPS.iter().map(|(n, _)| symbol(n)).chain(custom.iter().copied()).filter(|l| !excluded.contains(l)).collect()
 }
 
 pub fn mode_name(mode: u64) -> String {
@@ -110,12 +111,26 @@ mod tests {
     /// any level. An exclusion: every other known map.
     #[test]
     fn installed_levels_leave_out_the_excluded_maps() {
-        assert!(levels_without(&[]).is_empty());
+        assert!(levels_without(&[], &[]).is_empty());
         let dyson = symbol("mpl_combat_dyson");
-        let levels = levels_without(&[dyson]);
+        let levels = levels_without(&[dyson], &[]);
         assert_eq!(levels.len(), MAPS.len() - 1);
         assert!(!levels.contains(&dyson));
         assert!(levels.contains(&symbol("mpl_arena_a")));
         assert!(levels.contains(&symbol("mpl_combat_fission")));
+    }
+
+    /// A custom map is listed beside all of the game's own. The backend sends a
+    /// match on a custom level only to a server that lists it, and a list of
+    /// custom maps alone would say that the server can't host the others.
+    #[test]
+    fn installed_levels_name_the_custom_maps_too() {
+        let own = symbol("my_map");
+        let levels = levels_without(&[], &[own]);
+        assert_eq!(levels.len(), MAPS.len() + 1);
+        assert!(levels.contains(&own) && MAPS.iter().all(|(name, _)| levels.contains(&symbol(name))));
+        assert!(!levels_without(&[own], &[own]).contains(&own));
+        let loaded = crate::engine::map_file::tests::custom_arena("mpl_arena_listed_test");
+        assert!(installed_levels().contains(&loaded));
     }
 }

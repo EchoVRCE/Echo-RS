@@ -30,6 +30,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use tracing::{info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum BackendKind {
@@ -100,6 +102,12 @@ struct Args {
     /// shots over the rate and hits far from their victim; `off`.
     #[arg(long, env = "ERS_CHEAT_CHECKS", default_value = "log", value_parser = engine::checks::parse_mode)]
     cheat_checks: engine::checks::Mode,
+
+    /// The central server's address and this host's key: JSON,
+    /// `{"url": "https://..", "key": "apk_.."}`. When unset: `central.json`
+    /// beside the server. Without the file nothing is sent anywhere.
+    #[arg(long, env = "ERS_CENTRAL_FILE")]
+    central_file: Option<std::path::PathBuf>,
 
     /// Where players on the internet reach the game servers when it isn't
     /// this machine's address and UDP ports, such as a playit.gg tunnel:
@@ -233,9 +241,60 @@ struct Args {
     #[arg(long, env = "ERS_EXCLUDE_MAPS", value_delimiter = ',')]
     exclude_maps: Vec<String>,
 
+    /// Host custom maps from this folder's map files (`<level>.server.json`,
+    /// as the map's editor writes them): their network ids, variables and
+    /// game types. Files that can't be used are named in the log.
+    #[arg(long, env = "ERS_MAPS", value_name = "DIR")]
+    maps: Option<PathBuf>,
+
+    /// Where the server gets maps from. Unless set: the list that
+    /// EVR-Runtime gives the players their maps from, of which the server
+    /// loads only the server files. `off`, or another address (https://...)
+    /// with a `manifest.json` and the files beside it. Also `maps_cdn` in
+    /// `echocombat.ini` beside the server.
+    #[arg(long, env = "ERS_MAPS_CDN", value_name = "ADDRESS|off")]
+    maps_cdn: Option<String>,
+
+    /// Let one map file change a stock level, by the file's SHA-256
+    /// (comma-separated, e.g. mpl_arena_a=<64 hex digits>).
+    #[arg(long, env = "ERS_STOCK_MAP", value_name = "LEVEL=SHA256", value_delimiter = ',', value_parser = engine::map_file::parse_stock_map, requires = "maps")]
+    stock_map: Vec<(String, [u8; 32])>,
+
+    /// Every arena or combat match opens on this map, whatever the player
+    /// picks (built-in backend): to try a custom map from the game's own menu.
+    #[arg(long, env = "ERS_MATCH_MAP", value_name = "LEVEL")]
+    match_map: Option<String>,
+
+    /// Every social lobby opens on this map from --maps (built-in backend).
+    /// Kinds of lobby its file isn't for stay on the game's own lobby.
+    #[arg(long, env = "ERS_LOBBY_MAP", value_name = "LEVEL")]
+    lobby_map: Option<String>,
+
+    /// Remove a player whose game hasn't finished loading a map from --maps
+    /// after this many seconds (60 or more). Off unless set; the log names
+    /// such a player after 60 seconds either way. Spectators always stay.
+    #[arg(long, env = "ERS_LOADING_LIMIT", value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(60..))]
+    loading_limit: Option<u64>,
+
+    /// Matches on custom maps count for the players' accounts too: wins,
+    /// statistics and XP. Off unless set, since a map's maker decides how
+    /// fast a match on it is won. Matches on the game's own maps always count.
+    #[arg(long, env = "ERS_CUSTOM_MAP_REWARDS")]
+    custom_map_rewards: bool,
+
+    /// Write into the log once a second what each match's map scripts took
+    /// in a frame, on average and at most.
+    #[arg(long, env = "ERS_SCRIPT_TIMES")]
+    script_times: bool,
+
     /// Print the known game-mode and map names (for the filters) and exit.
     #[arg(long)]
     list_modes: bool,
+
+    /// Print the script steps a map file may use on this server, one a line
+    /// (version, step, answer, inputs; tab-separated), and exit.
+    #[arg(long)]
+    script_steps: bool,
 
     /// Run the headless test client against a service base URL (e.g.
     /// ws://127.0.0.1:7777) instead of starting a server.
@@ -500,8 +559,21 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&args.log)))
         .with_target(false)
+        .finish()
+        .with(engine::script_gate::LogGate)
         .init();
+    if args.script_steps {
+        print!("{}", engine::session::scripts::list_steps());
+        return Ok(());
+    }
     engine::checks::set_mode(args.cheat_checks);
+    if let Some(file) = args.central_file.clone().or_else(|| Some(std::env::current_exe().ok()?.with_file_name("central.json"))) {
+        match engine::feed::Central::read(&file, args.replay_dir.clone()) {
+            Ok(Some(c)) => engine::feed::start(c),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "central.json can't be used: nothing is sent to Apollo"),
+        }
+    }
     engine::balance::set_base(engine::balance::Base { echocombat: !args.no_veilnet, medigun: engine::veilnet::medigun_from_file(), stock: true });
     if let Some(path) = &args.balance
         && let Err(e) = engine::balance::load(path)
@@ -521,6 +593,12 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     engine::session::set_frame_hz(args.frame_hz);
+    if let Some(folder) = &args.maps {
+        engine::map_file::load_folder(folder, &args.stock_map)?;
+    }
+    engine::session::set_loading_limit(args.loading_limit.unwrap_or(0));
+    engine::session::set_custom_map_rewards(args.custom_map_rewards);
+    engine::session::scripts::log_times(args.script_times);
     engine::session::set_allow_8v8(args.allow_8v8);
     engine::xmas::set_season(engine::xmas::season_from(&args.season));
     match engine::xmas::season() {
@@ -740,7 +818,25 @@ async fn main() -> Result<()> {
         }
     }
     let store = store::Store::open(&args.data_dir, !args.no_unlock_all, args.require_password).context("opening data directory")?;
+    let only_here = std::env::var_os("ECHO_NO_CDN").is_some_and(|v| !v.is_empty() && v != "0");
+    let maps_cdn = args.maps_cdn.clone().or_else(|| engine::veilnet::setting_from_file("maps_cdn"));
+    match engine::map_cdn::source(maps_cdn.as_deref(), only_here).context("the address of the maps (maps_cdn)")? {
+        Some(source) => engine::map_cdn::start(source, args.data_dir.join("maps-cdn")).await?,
+        None => info!("no maps are loaded from the CDN: switched off"),
+    }
     let hub = lobby::Hub::new(store, lobby::Advertise { lan_ip, public_ip }, moderators);
+    if let Some(name) = &args.match_map {
+        if !matches!(args.backend, BackendKind::Builtin) {
+            bail!("--match-map is for the built-in backend; with another one the match maker picks the map");
+        }
+        hub.use_match_map(name)?;
+    }
+    if let Some(name) = &args.lobby_map {
+        if !matches!(args.backend, BackendKind::Builtin) {
+            bail!("--lobby-map is for the built-in backend; with another one the match maker picks the lobby");
+        }
+        hub.use_lobby_map(name)?;
+    }
     let tunnel = public_addrs(&args.public_addr)?;
     if !tunnel.is_empty() {
         if matches!(backend, upstream::Backend::Builtin) {
@@ -895,6 +991,7 @@ async fn main() -> Result<()> {
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
     }
     pool.shutdown().await;
+    tokio::task::spawn_blocking(|| engine::feed::finish(Duration::from_secs(8))).await.ok();
     tokio::task::spawn_blocking(upnp::close_all).await.ok();
     Ok(())
 }

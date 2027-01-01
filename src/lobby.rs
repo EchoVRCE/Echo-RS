@@ -230,6 +230,10 @@ pub struct Advertise {
 pub struct Hub {
     state: Mutex<State>,
     pub modes: Modes,
+    /// `--match-map`: the level every new arena or combat match opens on, whatever the player asked for.
+    pub match_map: std::sync::OnceLock<u64>,
+    /// `--lobby-map`: the level every new social lobby opens on, for the game types its map file has.
+    pub lobby_map: std::sync::OnceLock<u64>,
     pub store: Arc<Store>,
     pub advertise: Advertise,
     /// Signalled whenever a server registers or becomes free.
@@ -268,6 +272,8 @@ impl Hub {
         Arc::new(Self {
             state: Mutex::new(State { next_server_id: 1, ..Default::default() }),
             modes: Modes::new(),
+            match_map: std::sync::OnceLock::new(),
+            lobby_map: std::sync::OnceLock::new(),
             store,
             advertise,
             server_freed: Notify::new(),
@@ -561,6 +567,38 @@ impl Hub {
         }
     }
 
+    /// `--match-map <name>`. A map that is only a lobby is an error: no match could start.
+    pub fn use_match_map(&self, name: &str) -> anyhow::Result<()> {
+        let level = symbol(name);
+        if crate::engine::map_file::only_social(level) {
+            anyhow::bail!("--match-map {name}: that map is a lobby. Use --lobby-map {name}");
+        }
+        let _ = self.match_map.set(level);
+        Ok(())
+    }
+
+    /// `--lobby-map <name>`. The map files must have been read.
+    pub fn use_lobby_map(&self, name: &str) -> anyhow::Result<()> {
+        use crate::engine::map_file;
+        let level = symbol(name);
+        if !map_file::usable(level) {
+            anyhow::bail!("--lobby-map {name}: the folder of --maps has no usable file for that map. If the file is there, the log above says what is wrong with it");
+        }
+        let kinds = [("public", self.modes.social), ("private", self.modes.social_private)];
+        let (on_it, stock): (Vec<_>, Vec<_>) = kinds.into_iter().partition(|&(_, mode)| map_file::hosts(mode, level));
+        if on_it.is_empty() {
+            anyhow::bail!("--lobby-map {name}: that map isn't a lobby, its file has no social game type. For matches use --match-map {name}");
+        }
+        for (kind, _) in on_it {
+            info!(map = name, "{kind} lobbies open on this map (--lobby-map)");
+        }
+        for (kind, _) in stock {
+            warn!(map = name, "{kind} lobbies stay on the game's own: the map file isn't for them");
+        }
+        let _ = self.lobby_map.set(level);
+        Ok(())
+    }
+
     /// Periodic housekeeping: release servers whose lobby stayed empty.
     pub fn reap(&self) {
         let mut s = self.state.lock();
@@ -681,7 +719,13 @@ impl Hub {
         let lobby_id = match target {
             Some(id) => id,
             None => {
-                let level_wanted = if req.level == 0 || req.level == u64::MAX {
+                let hosts_map = match kind {
+                    ModeKind::Social => self.lobby_map.get().filter(|&&l| crate::engine::map_file::hosts(mode, l)),
+                    _ => self.match_map.get(),
+                };
+                let level_wanted = if let Some(&level) = hosts_map {
+                    level
+                } else if req.level == 0 || req.level == u64::MAX {
                     if req.settings.level > 0 { req.settings.level as u64 } else { self.modes.default_level(mode) }
                 } else {
                     req.level
@@ -691,6 +735,10 @@ impl Hub {
                 }
                 if crate::engine::draining() {
                     return Placement::Fail(fail::SERVER_FIND_FAILED, "This server is updating; try again in a minute");
+                }
+                if let Some(why) = crate::engine::map_file::refusal(mode, level_wanted) {
+                    warn!(level = %crate::engine::filter::level_name(level_wanted), mode = self.modes.name(mode), "a match refused: {why}");
+                    return Placement::Fail(fail::SERVER_FIND_FAILED, "This server can't run that map. The host's log says why");
                 }
                 // Allocate a free server (embedded instances first: lowest latency).
                 let Some(server_id) = s.servers.values().filter(|g| g.lobby.is_none()).max_by_key(|g| g.embedded).map(|g| g.id) else {
@@ -843,6 +891,100 @@ fn close_lobby(s: &mut State, lid: Uuid) {
 
 pub fn env_msg(m: Em) -> pb::Envelope {
     pb::Envelope { cid: Uuid::new_v4().to_string(), message: Some(m) }
+}
+
+#[cfg(test)]
+mod refused_map_tests {
+    use super::*;
+    use crate::sns::SessionSettings;
+
+    /// Guards the player who picks a map its file isn't for: told at once, and no lobby is left behind.
+    #[test]
+    fn a_map_that_cannot_run_the_mode_is_refused_before_a_lobby_is_made() {
+        let level = crate::engine::map_file::tests::custom_arena("mpl_arena_refused_test");
+        let dir = std::env::temp_dir().join(format!("ers-refused-test-{}-{}", std::process::id(), rand::random::<u32>()));
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let _g = rt.enter();
+        let store = Store::open(&dir, true, false).expect("open");
+        let hub = Hub::new(store, Advertise { lan_ip: Ipv4Addr::LOCALHOST, public_ip: Ipv4Addr::LOCALHOST }, Default::default());
+        let xpid = XpId { platform: 4, account: 78 };
+        let place = |mode: &str| {
+            let mode = symbol(mode);
+            let req = LobbyRequest {
+                kind: LobbyRequestKind::Create { region: 0, lobby_type: 1 },
+                version_lock: 0,
+                mode,
+                level,
+                platform: 0,
+                login_session: Uuid::nil(),
+                cross_play: true,
+                group_id: Uuid::nil(),
+                settings: SessionSettings { appid: String::new(), mode: mode as i64, level: level as i64, features: Vec::new() },
+                entrants: Vec::new(),
+            };
+            hub.place(&mut hub.state.lock(), &req, mode, xpid, TEAM_ANY)
+        };
+        assert!(matches!(place("echo_combat"), Placement::Fail(fail::SERVER_FIND_FAILED, _)));
+        assert!(matches!(place("echo_arena"), Placement::NeedServer), "its own mode only waits for a server");
+        assert!(hub.state.lock().lobbies.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guards the host's own lobby: public lobbies open on it, a kind its file isn't for stays on the game's own, and
+    /// a name that can't work stops the start.
+    #[test]
+    fn lobbies_open_on_the_hosts_map() {
+        let own = crate::engine::map_file::tests::custom_lobby("mpl_own_lobby_test");
+        crate::engine::map_file::tests::custom_arena("mpl_no_lobby_test");
+        let dir = std::env::temp_dir().join(format!("ers-lobby-map-test-{}-{}", std::process::id(), rand::random::<u32>()));
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let _g = rt.enter();
+        let store = Store::open(&dir, true, false).expect("open");
+        let hub = Hub::new(store, Advertise { lan_ip: Ipv4Addr::LOCALHOST, public_ip: Ipv4Addr::LOCALHOST }, Default::default());
+        let said = |r: anyhow::Result<()>| r.expect_err("refused").to_string();
+        assert!(said(hub.use_lobby_map("mpl_not_there_test")).contains("no usable file"));
+        assert!(said(hub.use_lobby_map("mpl_no_lobby_test")).contains("isn't a lobby"));
+        assert!(said(hub.use_match_map("mpl_own_lobby_test")).contains("Use --lobby-map mpl_own_lobby_test"));
+
+        let level_for = |mode: u64| {
+            let mut s = hub.state.lock();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let server = GameServer {
+                id: 1,
+                tx,
+                internal_ip: Ipv4Addr::LOCALHOST,
+                external_ip: Ipv4Addr::LOCALHOST,
+                port: 1,
+                lobby: None,
+                embedded: true,
+                idle_since: Instant::now(),
+                recent: HashMap::new(),
+            };
+            s.servers.insert(1, server);
+            s.lobbies.clear();
+            let req = LobbyRequest {
+                kind: LobbyRequestKind::Find { current_lobby: Uuid::nil() },
+                version_lock: 0,
+                mode,
+                level: u64::MAX,
+                platform: 0,
+                login_session: Uuid::nil(),
+                cross_play: true,
+                group_id: Uuid::nil(),
+                settings: SessionSettings { appid: String::new(), mode: mode as i64, level: 0, features: Vec::new() },
+                entrants: Vec::new(),
+            };
+            drop(hub.place(&mut s, &req, mode, XpId { platform: 4, account: 79 }, TEAM_ANY));
+            s.lobbies.values().next().map(|l| l.level)
+        };
+        let stock = hub.modes.level_social;
+        assert_eq!(level_for(hub.modes.social), Some(stock), "without --lobby-map as before");
+        hub.use_lobby_map("mpl_own_lobby_test").expect("a lobby");
+        assert_eq!(level_for(hub.modes.social), Some(own));
+        assert_eq!(level_for(hub.modes.social_private), Some(stock));
+        assert_eq!(level_for(hub.modes.arena), Some(hub.modes.level_arena));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

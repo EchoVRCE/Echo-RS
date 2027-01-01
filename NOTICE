@@ -10,3 +10,7 @@ Apache License 2.0 (see LICENSE-APACHE):
 - src/wire
 - parts of src/engine/msg.rs, session.rs, stats.rs and transport.rs
 - some of the .hex files in src/engine/data (unmodified)
+
+It also includes echo-script and echo_server_map (crates/),
+Copyright (c) 2026 EchoConstruct contributors, licensed under the
+MIT License (the same terms as in LICENSE).

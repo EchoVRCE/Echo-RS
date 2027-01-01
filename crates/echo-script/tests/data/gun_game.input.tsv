@@ -1,0 +1,20 @@
+# Every second kill gives the team its next weapon; the third weapon wins. Killing oneself counts for nobody.
+0	player	1	0
+0	player	2	1
+60	killed	2	1
+90	respawn	2
+120	killed	2	1
+150	respawn	2
+# Both are dead at once: each death counts for one.
+180	killed	1	2
+185	killed	2	1
+200	respawn	1
+210	respawn	2
+240	killed	2	1
+270	respawn	2
+330	killed	1	1
+350	respawn	1
+360	killed	2	1
+390	respawn	2
+420	killed	2	1
+2400	end

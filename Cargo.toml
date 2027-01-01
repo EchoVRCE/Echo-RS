@@ -1,9 +1,13 @@
 [package]
 name = "echo-rust-server"
-version = "0.9.6"
+version = "0.10.0"
 edition = "2024"
 description = "Standalone, all-Rust Echo VR server: login/config/matching services plus its own game-server engine. No Echo VR install needed."
 license = "MIT"
+
+[workspace]
+members = ["crates/echo-script", "crates/echo-server-map"]
+exclude = ["launcher"]
 
 [[bin]]
 name = "echo-rust-server"
@@ -34,10 +38,12 @@ aes = "0.8"
 cbc = "0.1"
 hmac = "0.12"
 socket2 = "0.6"
+echo-script = { path = "crates/echo-script" }
+echo_server_map = { path = "crates/echo-server-map" }
 ureq = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 hex = "0.4"

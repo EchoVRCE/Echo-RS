@@ -128,6 +128,8 @@ pub struct Received {
 }
 
 pub struct Transport {
+    /// What this client calls a map file's level and disc.
+    pub alias: Option<std::sync::Arc<super::map_file::Alias>>,
     out: Outbound,
     inb: Inbound,
     rel_enc: MessageEncoder,
@@ -165,6 +167,7 @@ pub struct Transport {
     /// Mailbox `(key, type)` pairs queued for this frame that must go out
     /// self-contained (`relative = false` on their existing ECE id).
     pub(crate) queued_mailbox_whole: HashSet<(u64, u64)>,
+    from_scripts: super::script_gate::Share,
     /// Join trace: every message type queued to this peer (type, mailbox, len) -> count.
     pub trace: bool,
     pub sent_types: HashMap<(u64, bool, usize), u32>,
@@ -190,7 +193,14 @@ pub struct Transport {
     pub stats: LinkStats,
     /// `stats` at the last `link_window`.
     link_from: LinkStats,
+    /// `stats` about every `RECENT_STEP`, going back `RECENT`, oldest first
+    /// (`recent_link`).
+    recent: VecDeque<(Instant, LinkStats)>,
 }
+
+/// How far back `recent_link` looks, and how often a mark is kept for it.
+const RECENT: Duration = Duration::from_secs(5);
+const RECENT_STEP: Duration = Duration::from_millis(250);
 
 /// Relay wait samples kept per window (the rest are not recorded).
 const MAX_RELAY_SAMPLES: usize = 16_384;
@@ -335,7 +345,9 @@ impl Transport {
             queued_reliable: Vec::new(),
             queued_mailbox: Vec::new(),
             queued_mailbox_whole: HashSet::new(),
+            from_scripts: Default::default(),
             trace: false,
+            alias: None,
             sent_types: HashMap::new(),
             ack_owed: false,
             srtt: Duration::from_millis(30),
@@ -347,6 +359,7 @@ impl Transport {
             window_from: (Instant::now(), 0, 0),
             stats: LinkStats::default(),
             link_from: LinkStats::default(),
+            recent: VecDeque::new(),
         }
     }
 
@@ -372,6 +385,7 @@ impl Transport {
         if seq >= first {
             self.stats.seq_hi = self.stats.seq_hi.max(seq);
         }
+        self.mark_link(Instant::now());
         if plain.len() < 8 {
             return None;
         }
@@ -611,18 +625,46 @@ impl Transport {
         self.rel_acked = ack;
     }
 
+    fn for_client(&self, ty: u64, data: &[u8]) -> Vec<u8> {
+        let mut data = data.to_vec();
+        if let Some(alias) = &self.alias {
+            alias.outgoing(ty, &mut data);
+        }
+        data
+    }
+
     pub fn queue_reliable(&mut self, ty: u64, data: &[u8]) {
+        if let Some(now) = super::script_gate::running() {
+            if !self.from_scripts.takes(now, ty, data, self.queued_reliable.len()) {
+                return;
+            }
+        } else {
+            self.from_scripts.outdated(ty, data);
+        }
+        self.push_reliable(ty, data);
+    }
+
+    /// What a map's scripts sent too fast (`script_gate`), as far as there is room now.
+    pub fn queue_waiting_states(&mut self) {
+        while let Some(now) = super::script_gate::running()
+            && let Some((ty, data)) = self.from_scripts.next_waiting(now, self.queued_reliable.len())
+        {
+            self.push_reliable(ty, &data);
+        }
+    }
+
+    fn push_reliable(&mut self, ty: u64, data: &[u8]) {
         if self.trace {
             *self.sent_types.entry((ty, false, data.len())).or_default() += 1;
         }
-        self.queued_reliable.push((ty, data.to_vec()));
+        self.queued_reliable.push((ty, self.for_client(ty, data)));
     }
 
     pub fn queue_mailbox(&mut self, ty: u64, key: u64, data: &[u8]) {
         if self.trace {
             *self.sent_types.entry((ty, true, data.len())).or_default() += 1;
         }
-        self.queued_mailbox.push((ty, key, data.to_vec()));
+        self.queued_mailbox.push((ty, key, self.for_client(ty, data)));
     }
 
     /// Like `queue_mailbox`, but encoded against zero (`relative = false`) so
@@ -687,6 +729,27 @@ impl Transport {
             undecoded: b.undecoded - a.undecoded,
             stall_ms: b.mb_stall_ms - a.mb_stall_ms,
         }
+    }
+
+    /// Keeps a mark of the counters for `recent_link`, one just older than
+    /// `RECENT` staying as where it starts.
+    fn mark_link(&mut self, now: Instant) {
+        if self.recent.back().is_none_or(|(at, _)| now.saturating_duration_since(*at) >= RECENT_STEP) {
+            self.recent.push_back((now, self.stats));
+            while self.recent.get(1).is_some_and(|(at, _)| now.saturating_duration_since(*at) >= RECENT) {
+                self.recent.pop_front();
+            }
+        }
+    }
+
+    /// The last 5 seconds of the link: the peer's packets that never got
+    /// here, in percent, and how long their states stood still (ms).
+    pub fn recent_link(&self) -> (f32, u64) {
+        let Some((_, a)) = self.recent.front() else { return (0.0, 0) };
+        let b = &self.stats;
+        let span = b.seq_hi.saturating_sub(a.seq_hi);
+        let lost = span.saturating_sub(b.pkts_ok - a.pkts_ok);
+        (if span == 0 { 0.0 } else { lost as f32 * 100.0 / span as f32 }, b.mb_stall_ms - a.mb_stall_ms)
     }
 
     /// Seconds the oldest unacked reliable frame has been waiting.
@@ -1202,6 +1265,35 @@ mod tests {
         let d = rx.link_window();
         assert_eq!(d.dropped_here + d.pkts, 2, "{d:?}");
         assert!(rx.stats.net_loss_pct() < 10.0);
+    }
+
+    /// Loss shows while it is recent, and is gone 5 seconds after.
+    #[test]
+    fn recent_loss_is_of_the_last_seconds() {
+        let (mut tx, mut rx) = pair();
+        let mut send = |rx: &mut Transport, n: usize, lose: usize| {
+            for i in 0..n {
+                let mut out = Vec::new();
+                tx.mailbox_now(0x1234, 7, &[1; 16], &mut out);
+                if lose == 0 || i % lose != lose / 2 {
+                    rx.receive(&out.pop().unwrap());
+                }
+            }
+        };
+        let age = |rx: &mut Transport, by: Duration| rx.recent.iter_mut().for_each(|m| m.0 -= by);
+        assert_eq!(rx.recent_link().0, 0.0);
+        send(&mut rx, 100, 0);
+        assert_eq!(rx.recent_link().0, 0.0);
+        send(&mut rx, 100, 5);
+        let l = rx.recent_link().0;
+        assert!((8.0..13.0).contains(&l), "20 of 200: {l}");
+        // Six seconds on, with marks along the way, none of it is recent.
+        for _ in 0..24 {
+            age(&mut rx, RECENT_STEP);
+            send(&mut rx, 10, 0);
+        }
+        assert_eq!(rx.recent_link().0, 0.0);
+        assert!(rx.recent.len() <= 22, "{} marks", rx.recent.len());
     }
 
     /// The christmas lobby's 36 objects in one message (1304 bytes, as

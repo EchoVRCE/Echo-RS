@@ -3,6 +3,48 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### Added
+- Custom maps and game modes. The server reads a map's goals, walls, objects, rules
+  and scripts from one file, `<level>.server.json`. Put such files into a folder and
+  start with `--maps <folder>`. See CUSTOM_MAPS_DEV.md.
+- Maps from the community's list, the one the players' games use. The server loads
+  the small server files on it by itself, never the levels. This is on by default:
+  it asks for the list at the start, about every five minutes, and sometimes when a
+  match begins. To turn it off: `--maps-cdn off`, or `maps_cdn=off` under
+  `[server]` in echocombat.ini.
+- New options: `--maps`, `--maps-cdn`, `--stock-map`, `--match-map`, `--lobby-map`,
+  `--loading-limit`, `--custom-map-rewards` and `--script-times`.
+
+### Changed
+- Matches on levels that aren't the game's own give no wins, statistics or XP, and no
+  gold, silver and bronze, unless `--custom-map-rewards` is set. They are never sent
+  to Apollo.
+- An own goal tells the speed and distance of its throw, and gives the points of the
+  place it came from.
+- `handicapping_disc_respawn_left_offset`, `_up_offset` and `_towards_offset` in the
+  balance settings now decide where the disc starts after a goal. The server ignored
+  them before. The usual values change nothing.
+
+## 0.10.0 (2026-12-30)
+
+### Added
+- **Arena matches can go to Apollo**, which looks for cheaters. Only with a
+  `central.json` beside the server, which each host gets for themselves:
+  without it nothing is sent and nothing changes. What is sent, and how to set
+  it up: `APOLLO.md`. Combat and lobbies are never sent.
+- Match replays show which hand holds the disc.
+
+### Changed
+- The launcher records arena matches by default (kept for 7 days) when there is
+  a `central.json`. For everybody else the default stays off.
+
+### Fixed
+- The launcher finds its updates again after the move to EchoVRCE. It refused
+  them with "unexpected download address", as GitHub writes the name with
+  capitals. Launchers up to 0.9.6 have to be updated by hand once.
+
 ## 0.9.6 (2026-12-29)
 
 ### Fixed

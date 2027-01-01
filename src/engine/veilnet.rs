@@ -77,27 +77,39 @@ pub const SETTINGS_FILE: &str = "echocombat.ini";
 /// MEDIGUN is on only when `echocombat.ini` beside the server says
 /// `medigun=1` under `[server]`. There is no other switch.
 pub fn medigun_from_file() -> bool {
-    let Some(path) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(SETTINGS_FILE))) else { return false };
-    let on = std::fs::read_to_string(&path).is_ok_and(|t| medigun_in(&t));
+    let on = settings().is_some_and(|text| medigun_in(&text));
     if on {
-        info!(file = %path.display(), "EchoCombat MEDIGUN allowed");
+        info!(file = SETTINGS_FILE, "EchoCombat MEDIGUN allowed");
     }
     on
 }
 
 fn medigun_in(ini: &str) -> bool {
+    setting_in(ini, "medigun").as_deref() == Some("1")
+}
+
+fn settings() -> Option<String> {
+    std::fs::read_to_string(std::env::current_exe().ok()?.parent()?.join(SETTINGS_FILE)).ok()
+}
+
+/// A value of the section `[server]` in the settings file beside the server.
+pub fn setting_from_file(name: &str) -> Option<String> {
+    setting_in(&settings()?, name)
+}
+
+fn setting_in(ini: &str, name: &str) -> Option<String> {
     let mut section = String::new();
     for line in ini.lines().map(str::trim) {
         if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = s.trim().to_ascii_lowercase();
         } else if section == "server"
             && let Some((k, v)) = line.split_once('=')
-            && k.trim().eq_ignore_ascii_case("medigun")
+            && k.trim().eq_ignore_ascii_case(name)
         {
-            return v.trim() == "1";
+            return Some(v.trim().to_owned());
         }
     }
-    false
+    None
 }
 
 /// A VeilNet packet, if `d` is one.

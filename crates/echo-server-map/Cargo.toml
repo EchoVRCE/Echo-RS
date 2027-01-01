@@ -1,0 +1,30 @@
+[package]
+name = "echo_server_map"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Reads and checks Echo server map files (FORMAT.md, version 1)"
+publish = false
+
+[lib]
+name = "echo_server_map"
+
+[[bin]]
+name = "server-map-check"
+path = "src/main.rs"
+required-features = ["programs"]
+
+[features]
+default = ["programs"]
+# Loads the programs too. Without it the crate only unpacks them.
+programs = ["dep:echo-script"]
+
+[dependencies]
+echo-script = { path = "../echo-script", optional = true }
+serde = { version = "1", default-features = false, features = ["std"] }
+# Not `float_roundtrip`: it would change how the whole server reads numbers. A last
+# bit off in an f64 is gone in the f32 that goes out.
+serde_json = "1"
+sha2 = "0.10"
+zstd = { version = "0.13", default-features = false }

@@ -1,0 +1,8 @@
+1.008	R15NetSetInt	name=s:ccbb371a01b7d767 value=i:1
+1.008	R15NetPlayerEquipmentSetWeaponSlotNode	actor=s:0000000000000001 arg1=s:e32dc7c9da8051a4
+2.008	R15NetSetInt	name=s:ccbb371a01b7d767 value=i:2
+2.008	R15NetPlayerEquipmentSetWeaponSlotNode	actor=s:0000000000000001 arg1=s:41d2d5321928020a
+3.508	R15NetSetInt	name=s:ccbb371a01b7d767 value=i:3
+3.508	R15NetSendEventNode	name=s:e55b78ff1552a210 relay=b:0
+18.516	R15NetReturnToLobbyNode	
+end	faults 0

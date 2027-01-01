@@ -55,7 +55,28 @@ pub struct Replays {
 
 impl Default for Replays {
     fn default() -> Self {
-        Self { on: false, hz: 60, which: Which::All, min_secs: 60, keep_days: 0, upload: false }
+        Self::for_host(std::env::current_exe().is_ok_and(|exe| exe.with_file_name("central.json").is_file()))
+    }
+}
+
+impl Replays {
+    /// On for who hosts with Apollo (a `central.json` beside the launcher): it
+    /// asks for the replay of a match in which somebody was flagged, within
+    /// hours, so a week is enough. Off for everybody else.
+    fn for_host(apollo: bool) -> Self {
+        Self { on: apollo, hz: 60, which: Which::All, min_secs: 60, keep_days: if apollo { 7 } else { 0 }, upload: false }
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    #[test]
+    fn replays_are_only_on_by_themselves_with_apollo() {
+        let (with, without) = (Replays::for_host(true), Replays::for_host(false));
+        assert!(with.on && with.keep_days == 7 && !with.upload);
+        assert!(!without.on && without.keep_days == 0 && !without.upload);
     }
 }
 

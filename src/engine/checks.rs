@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use super::gear_table::{GearTable, Gun};
 use tracing::{info, warn};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,7 +192,7 @@ impl Checks {
     }
 
     /// A shot fired: whether it is within its gun's rate.
-    pub fn fired(&mut self, w: &Value, who: SocketAddr, instance: u8, damage: f32, now: Instant) -> bool {
+    pub fn fired(&mut self, w: &GearTable, who: SocketAddr, instance: u8, damage: f32, now: Instant) -> bool {
         if mode() == Mode::Off {
             return true;
         }
@@ -261,69 +261,56 @@ impl Checks {
     }
 }
 
-fn num(v: &Value, k: &str) -> Option<f32> {
-    v.get(k).and_then(Value::as_f64).map(|x| x as f32)
-}
-
-/// The weapons whose shots do `damage` (exact, or within COMET's charge range).
-fn guns_doing(w: &Value, damage: f32) -> Vec<&Value> {
-    let Some(props) = w.get("weapon_properties").and_then(Value::as_object) else { return Vec::new() };
-    props
-        .values()
-        .filter(|p| match (num(p, "projectile_damage"), num(p, "projectile_damage_min"), num(p, "projectile_damage_max")) {
-            (Some(d), _, _) => (d - damage).abs() < 0.01,
-            (None, Some(lo), Some(hi)) => damage >= lo - 0.01 && damage <= hi + 0.01,
-            _ => false,
-        })
-        .collect()
-}
-
-/// Projectiles one trigger pull sends: the drone's `blaster` fires 9 at
-/// once (native: 18 a second, in bursts with no gap).
-fn pellets(p: &Value) -> u32 {
-    if num(p, "volume_damage").is_some() { 9 } else { 1 }
+/// Whether `gun`'s shots do `damage` (exact, or within COMET's charge range).
+fn does(gun: &Gun, damage: f32) -> bool {
+    match (gun.damage, gun.damage_min, gun.damage_max) {
+        (Some(d), _, _) => (d - damage).abs() < 0.01,
+        (None, Some(lo), Some(hi)) => damage >= lo - 0.01 && damage <= hi + 0.01,
+        _ => false,
+    }
 }
 
 /// The most shots a gun fires in `RATE_WINDOW`, with room for bunching.
-fn shots_for(p: &Value) -> u32 {
-    let burst = num(p, "fire_count").unwrap_or(1.0).max(1.0);
-    let fire = num(p, "fire_delay").or_else(|| num(p, "fire_delay_end")).unwrap_or(0.0);
-    let refire = num(p, "refire_delay").unwrap_or(0.0);
-    let cycle = if burst > 1.0 { refire + (burst - 1.0) * fire } else { fire.max(refire) }.max(0.02);
-    let most = pellets(p) as f32 * burst * ((RATE_WINDOW.as_secs_f32() / cycle).floor() + 1.0);
-    (most * 1.25).ceil() as u32 + 2 * pellets(p)
+pub fn shots_for(of_drone: bool, fire_count: f32, fire_delay: f32, refire_delay: f32) -> u32 {
+    // The drone's `blaster` fires 9 at once (native: 18 a second, in bursts with no gap).
+    let pellets = if of_drone { 9 } else { 1 };
+    let burst = fire_count.max(1.0);
+    let cycle = if burst > 1.0 { refire_delay + (burst - 1.0) * fire_delay } else { fire_delay.max(refire_delay) }.max(0.02);
+    let most = pellets as f32 * burst * ((RATE_WINDOW.as_secs_f32() / cycle).floor() + 1.0);
+    (most * 1.25).ceil() as u32 + 2 * pellets
 }
 
 /// The most shots in `RATE_WINDOW` for a shot of `damage` (the most
 /// permissive gun it could be; unknown damage: no limit, the damage check
 /// flags it).
-pub fn shots_allowed(w: &Value, damage: f32) -> u32 {
-    guns_doing(w, damage).into_iter().map(shots_for).max().unwrap_or(u32::MAX)
+pub fn shots_allowed(w: &GearTable, damage: f32) -> u32 {
+    w.guns.iter().filter(|g| does(g, damage)).map(|g| g.shots).max().unwrap_or(u32::MAX)
 }
 
 /// Whether `gun` is a player's own gun by name (not a drone's shot or its
 /// cone, which fire from the drone).
-pub fn hand_gun(w: &Value, gun: u64) -> bool {
-    w.get("weapon_properties").and_then(Value::as_object).is_some_and(|m| m.iter().any(|(k, p)| crate::sns::symbol(k) == gun && num(p, "volume_damage").is_none()))
+pub fn hand_gun(w: &GearTable, gun: u64) -> bool {
+    w.guns.iter().any(|g| g.name == gun && !g.of_drone)
 }
 
 /// The most damage a hit from `gun` (its name's symbol, or ff.. for a drone's
 /// shot) can claim: its weapon's damage, else the most any weapon does.
-pub fn most_damage(w: &Value, gun: u64) -> f32 {
-    let Some(props) = w.get("weapon_properties").and_then(Value::as_object) else { return f32::MAX };
-    let top = |p: &Value| num(p, "projectile_damage").or_else(|| num(p, "projectile_damage_max"));
-    let named = if gun == u64::MAX { props.get("blaster") } else { props.iter().find(|(k, _)| crate::sns::symbol(k) == gun).map(|(_, v)| v) };
-    match named.and_then(top) {
-        Some(d) => d,
-        None => props.values().filter_map(top).fold(0.0, f32::max),
+pub fn most_damage(w: &GearTable, gun: u64) -> f32 {
+    const BLASTER: u64 = crate::wire::symbol::symbol("blaster");
+    if w.guns.is_empty() {
+        return f32::MAX;
     }
+    let top = |g: &Gun| g.damage.or(g.damage_max);
+    let name = if gun == u64::MAX { BLASTER } else { gun };
+    let named = w.guns.iter().find(|g| g.name == name).and_then(top);
+    named.unwrap_or_else(|| w.guns.iter().filter_map(top).fold(0.0, f32::max))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn w() -> &'static Value {
+    fn w() -> &'static GearTable {
         super::super::gear::combat_weapons_for_tests()
     }
 

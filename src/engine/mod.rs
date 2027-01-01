@@ -9,21 +9,30 @@
 
 pub mod announcer;
 pub mod arena_checks;
+pub mod feed;
+pub mod wire_apollo;
 pub mod awards;
 pub mod balance;
 pub mod body;
 pub mod checks;
 pub mod combat;
 pub mod gear;
+pub mod gear_table;
 pub mod filter;
 pub mod god;
 pub mod replay;
 mod repvars;
 pub mod goal;
 mod link;
+pub mod map_balance;
+mod match_facts;
+mod older_files;
+pub mod map_cdn;
+pub mod map_file;
 pub mod msg;
 pub mod props;
 pub mod rules;
+pub mod script_gate;
 pub mod session;
 pub mod stats;
 pub mod target;
@@ -342,6 +351,9 @@ fn frame_ticks() -> watch::Receiver<u64> {
         .subscribe()
 }
 
+/// Not all game servers leave the backend at the same moment.
+const ANNOUNCE_WITHIN: Duration = Duration::from_secs(20);
+
 /// What a game server tells the backend it runs. The website shows the number
 /// from it, and the whole text when hovered.
 pub const SERVER_VERSION: &str = concat!("EchoRustServer ", env!("CARGO_PKG_VERSION"));
@@ -373,6 +385,11 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
     let mut frames = frame_ticks();
     let mut god = god::subscribe();
     let mut host_cmds = target::subscribe();
+    let mut levels = map_file::level_changes();
+    // The backend is told the new levels then.
+    let mut announce_at: Option<Instant> = None;
+    // A session that waits for news of its map.
+    let mut held: Option<(pb::Envelope, map_cdn::News)> = None;
     let mut outbox: Vec<pb::Envelope> = Vec::new();
 
     let event = cfg.drive == Drive::Event;
@@ -436,10 +453,13 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                         link.send_now(registration(idx, port)).await;
                     }
                 }
-                link::Event::Down => if let Some(s) = session.as_mut() {
-                    s.backend_lost();
-                    outbox.append(&mut s.fleet_out);
-                },
+                link::Event::Down => {
+                    held = None;
+                    if let Some(s) = session.as_mut() {
+                        s.backend_lost();
+                        outbox.append(&mut s.fleet_out);
+                    }
+                }
                 link::Event::Msg(WsMsg::Binary(d)) => {
                     let Ok(e) = pb::Envelope::decode(d.as_slice()) else { continue };
                     if matches!(e.message, Some(Em::GameServerRegistrationSuccess(_) | Em::LobbySessionCreate(_))) && !link.registered {
@@ -450,7 +470,14 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                             outbox.append(&mut s.fleet_out);
                         }
                     }
-                    detach = on_fleet(idx, port, e, &mut session, &mut early_keys, &mut outbox, cfg);
+                    let level = match &e.message {
+                        Some(Em::LobbySessionCreate(c)) => Some(session_info(c).level),
+                        _ => None,
+                    };
+                    match level.and_then(map_cdn::news_of) {
+                        Some(news) => held = Some((e, news)),
+                        None => detach = on_fleet(idx, port, e, &mut session, &mut early_keys, &mut outbox, cfg),
+                    }
                 }
                 link::Event::Msg(WsMsg::Ping(p)) => link.send_now(WsMsg::Pong(p)).await,
                 link::Event::Msg(WsMsg::Text(t)) => match serde_json::from_str::<ResumeWord>(&t) {
@@ -522,6 +549,16 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                     s.flush_reliable();
                     send_udp(socket, s).await;
                 }
+            }
+            _ = async { held.as_mut().expect("guarded").1.as_mut().await }, if held.is_some() => {
+                let (create, _) = held.take().expect("guarded");
+                detach = on_fleet(idx, port, create, &mut session, &mut early_keys, &mut outbox, cfg);
+            }
+            _ = levels.changed() => announce_at = Some(Instant::now() + ANNOUNCE_WITHIN.mul_f64(rand::random())),
+            // It learns them only from the registration of a new connection. A match comes first.
+            _ = tokio::time::sleep_until(announce_at.unwrap_or(now).into()), if announce_at.is_some() && session.is_none() && held.is_none() => {
+                announce_at = None;
+                link.hang_up();
             }
             _ = frames.changed(), if frames_on => {
                 let s = session.as_mut().expect("guarded");
@@ -905,6 +942,11 @@ fn on_fleet(
                 out.push(session_event(info.lobby, pb::lobby_session_event_message::Code::Ended));
                 return false;
             }
+            if let Some(reason) = map_file::refusal(info.mode, info.level) {
+                warn!(instance = idx, port, lobby = %info.lobby, level = format_args!("{:#018x}", info.level), "session refused: {reason}");
+                out.push(session_event(info.lobby, pb::lobby_session_event_message::Code::Ended));
+                return false;
+            }
             info!(
                 instance = idx, port, lobby = %info.lobby,
                 mode = format_args!("{:#018x}", info.mode), level = format_args!("{:#018x}", info.level),
@@ -912,6 +954,8 @@ fn on_fleet(
             );
             let lobby = info.lobby;
             let mut sess = Session::new(info, cfg.arena_min_per_team);
+            sess.server = idx + 1;
+            sess.load_ahead();
             #[cfg(test)]
             sess.seat_for_test(&c.settings_json);
             for k in early_keys.drain(..) {

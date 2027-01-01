@@ -110,6 +110,22 @@ fn stock_equipment() -> String {
     serde_json::to_string(&doc).expect("json")
 }
 
+/// Whether the players' games have this gear, in `list` of `gear_table`: messages name it by the symbol of its `name`.
+pub fn has_gear(list: &str, item: u64) -> bool {
+    static GEAR: OnceLock<Vec<(String, u64)>> = OnceLock::new();
+    let gear = GEAR.get_or_init(|| {
+        let echocombat = BASE.get().copied().unwrap_or_default().echocombat;
+        let doc: Value = serde_json::from_str(ECHOCOMBAT_EQUIPMENT).expect("mp_equipment_echocombat.json");
+        let lists = doc.pointer("/gear_table").and_then(Value::as_object).into_iter().flatten();
+        lists
+            .flat_map(|(list, items)| items.as_array().into_iter().flatten().filter_map(move |i| Some((list, i.get("name")?.as_str()?))))
+            .filter(|(list, name)| echocombat || !ECHOCOMBAT_ONLY_GEAR.contains(&(list.as_str(), name)))
+            .map(|(list, name)| (list.clone(), crate::sns::symbol(name)))
+            .collect()
+    });
+    gear.iter().any(|(l, i)| l == list && *i == item)
+}
+
 /// Which weapon settings the blocks start from.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Base {
@@ -176,7 +192,19 @@ fn count_leaves(v: &Value) -> usize {
     }
 }
 
-fn doc_id(key: &str) -> u64 {
+/// The balance file with a combat map's timers and scores.
+pub fn map_settings_name(level: u64) -> Option<&'static str> {
+    use super::combat::{LEVEL_COMBUSTION, LEVEL_DYSON, LEVEL_FISSION, LEVEL_GAUSS};
+    match level {
+        LEVEL_DYSON => Some("mpl_combat_dyson_map_settings"),
+        LEVEL_COMBUSTION => Some("mpl_combat_combustion_map_settings"),
+        LEVEL_FISSION => Some("mpl_combat_fission_map_settings"),
+        LEVEL_GAUSS => Some("mpl_combat_gauss_map_settings"),
+        _ => None,
+    }
+}
+
+pub fn doc_id(key: &str) -> u64 {
     if key.len() == 16
         && let Ok(id) = u64::from_str_radix(key, 16)
     {
@@ -244,11 +272,10 @@ fn merge(into: &mut Value, from: &Value, path: &str, skipped: &mut Vec<String>) 
 
 /// A public arena match's values with its own changes (`game-balance`'s
 /// `mp_arena_rules`, this server's own keys among them) on top of the
-/// server's; None when it changes none of them.
-pub fn arena_for_match(changes: &Map<String, Value>) -> Option<ArenaPublic> {
+/// host's (or its map's, `blocks`); None when it changes none of them.
+pub fn arena_for_match(changes: &Map<String, Value>, blocks: &super::msg::Blocks) -> Option<ArenaPublic> {
     let own = changes.get("mp_arena_rules")?.as_object()?;
-    let all = super::msg::blocks();
-    let block = all.balance.iter().find(|(l, _)| *l == super::msg::LEVEL_ARENA).map(|(_, b)| b)?;
+    let block = blocks.balance.iter().find(|(l, _)| *l == super::msg::LEVEL_ARENA).map(|(_, b)| b)?;
     let mut rules = document(block, "mp_arena_rules")?;
     let mut server = server_arena();
     let (theirs, ours): (Map<String, Value>, Map<String, Value>) = own.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(k, _)| !SERVER_ARENA_KEYS.contains(&k.as_str()));
@@ -256,7 +283,7 @@ pub fn arena_for_match(changes: &Map<String, Value>) -> Option<ArenaPublic> {
     if let Value::Object(m) = &mut server {
         m.extend(ours);
     }
-    Some(ArenaPublic::from_rules_with(&rules, &server))
+    Some(ArenaPublic::planned(&rules, &server, blocks.arena_public.plan))
 }
 
 /// `body` (a block as clients get it) with one match's own changes on top
@@ -284,11 +311,15 @@ pub fn overlay(body: &[u8], changes: &Map<String, Value>) -> Result<Vec<u8>> {
 
 /// `body` with `changes` merged in (documents without changes keep their bytes).
 pub fn apply_to(body: &[u8], changes: &Map<String, Value>) -> Result<Vec<u8>> {
-    build(body, Base::default(), changes)
+    build(body, Base::default(), None, changes)
 }
 
-/// `body` on `base`, with `changes` merged in; untouched documents keep their bytes.
-pub fn build(body: &[u8], base: Base, changes: &Map<String, Value>) -> Result<Vec<u8>> {
+/// A map's changes to `mp_weapon_settings`, as its file has them.
+pub type Changes<'a> = Option<&'a Map<String, Value>>;
+
+/// `body` on `base`, with the map's weapons and then the host's `changes` merged in; untouched documents keep their
+/// bytes.
+pub fn build(body: &[u8], base: Base, map_weapons: Changes, changes: &Map<String, Value>) -> Result<Vec<u8>> {
     let mut docs = decode(body)?;
     // Native's blocks list their ids sorted (as signed numbers). Our Dyson,
     // Combustion and Fission blocks had the map's own document (capture
@@ -312,6 +343,14 @@ pub fn build(body: &[u8], base: Base, changes: &Map<String, Value>) -> Result<Ve
                 changed = true;
             }
         }
+    }
+    if let Some(own) = map_weapons
+        && let Some((_, bytes)) = docs.iter_mut().find(|(d, _)| *d == weapons)
+    {
+        let mut doc: Value = serde_json::from_slice(bytes).context("mp_weapon_settings")?;
+        super::map_balance::lay_weapons(&mut doc, own);
+        *bytes = serde_json::to_vec(&doc)?;
+        changed = true;
     }
     for (key, partial) in changes {
         let id = doc_id(key);
@@ -346,14 +385,14 @@ pub fn build(body: &[u8], base: Base, changes: &Map<String, Value>) -> Result<Ve
 }
 
 /// A captured block as clients get it: on this server's base, with the host's changes.
-pub fn apply(body: Vec<u8>) -> Vec<u8> {
+pub fn apply(body: Vec<u8>, map_weapons: Changes) -> Vec<u8> {
     let base = BASE.get().copied().unwrap_or_default();
     let l = loaded();
     let changes = &l.changes;
-    if !base.echocombat && !base.stock && changes.is_empty() && decode(&body).is_ok_and(|d| d.is_sorted_by_key(|(id, _)| *id as i64)) {
+    if !base.echocombat && !base.stock && map_weapons.is_none() && changes.is_empty() && decode(&body).is_ok_and(|d| d.is_sorted_by_key(|(id, _)| *id as i64)) {
         return body;
     }
-    match build(&body, base, changes) {
+    match build(&body, base, map_weapons, changes) {
         Ok(b) => b,
         Err(e) => {
             warn!(error = %e, "balance changes not applied; sending the stock settings");
@@ -365,10 +404,10 @@ pub fn apply(body: Vec<u8>) -> Vec<u8> {
 /// A captured block for a game without EchoCombat: the stock gear tables,
 /// with the host's changes. A stock game given EchoCombat's tables (its own
 /// tac mods retuned, gear it has no scripts for) broke its tac mod for good.
-pub fn apply_stock(body: Vec<u8>) -> Vec<u8> {
+pub fn apply_stock(body: Vec<u8>, map_weapons: Changes) -> Vec<u8> {
     let l = loaded();
     let changes = &l.changes;
-    match build(&body, Base { stock: true, ..Base::default() }, changes) {
+    match build(&body, Base { stock: true, ..Base::default() }, map_weapons, changes) {
         Ok(b) => b,
         Err(e) => {
             warn!(error = %e, "balance changes not applied; sending the stock settings");
@@ -423,9 +462,124 @@ pub struct ArenaPublic {
     /// Points a goal is worth from each scoring zone (`zone_0/1/2_point_value`:
     /// stock 2, 3, 3). See `stats::zone_of` for where the zones are.
     pub zone_points: [u32; 3],
+    pub handicap: Handicap,
+    pub plan: Plan,
     /// This server's scoring rules, for public and private matches.
     pub scoring_public: Scoring,
     pub scoring_private: Scoring,
+}
+
+/// How far from its centre place (metres) the disc starts for the team that was scored on
+/// (`handicapping_disc_respawn_left/up/towards_offset`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handicap {
+    pub left: f32,
+    pub up: f32,
+    pub towards: f32,
+}
+
+impl Default for Handicap {
+    fn default() -> Self {
+        Self { left: 0.0, up: 4.536, towards: 27.5 }
+    }
+}
+
+impl Handicap {
+    fn from_rules(rules: &Value) -> Self {
+        let d = Self::default();
+        let metres = |side: &str, usual: f32| {
+            let value = rules.pointer(&format!("/handicapping/handicapping_disc_respawn_{side}_offset")).and_then(Value::as_f64);
+            value.map_or(usual, |m| m.clamp(-250.0, 250.0) as f32)
+        };
+        Self { left: metres("left", d.left), up: metres("up", d.up), towards: metres("towards", d.towards) }
+    }
+
+    /// The disc's place (mm) from its `centre`, as the game's own script works it out: always along the level's axes.
+    pub fn place(&self, centre: (i32, i32, i32), blue_scored: bool) -> (i32, i32, i32) {
+        let side = if blue_scored { 1.0 } else { -1.0 };
+        let mm = |metres: f32| (metres * 1000.0).round() as i32;
+        (centre.0.saturating_sub(mm(self.left * side)), centre.1.saturating_add(mm(self.up)), centre.2.saturating_add(mm(self.towards * side)))
+    }
+}
+
+/// What this server goes by at values of its own, unless a map's file has others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plan {
+    /// Rounds in a public match (`round_count`).
+    pub round_count: u32,
+    /// Whether it ends as soon as one team has won most of them (`rounds_played`).
+    pub best_of: bool,
+    /// In the team rooms before each later round of a public match (`team_room_wait_time`).
+    pub team_room_secs: f32,
+    /// After a goal in a public match (`point_score_celebration_time`). None: `launch_secs`.
+    pub goal_secs: Option<f32>,
+    /// After that, in every match (`point_score_replay_time`).
+    pub replay_secs: f32,
+    /// `sudden_death_regulation_over_time` and `sudden_death_round_over_time`.
+    pub sd_regulation_over_secs: f32,
+    pub sd_round_over_secs: f32,
+    /// From a round's end to the next one, or from the match's end to the celebration (`round_over_time`).
+    pub round_over_secs: f32,
+    /// From a private match's round to its next one (`round_over_time` too, but this server waits less).
+    pub private_round_over_secs: f32,
+    /// The celebration's three parts (`post_round_over_time`, `celebration_time`, `celebration_personal_stats_time`).
+    pub post_round_over_secs: f32,
+    pub celebration_secs: f32,
+    pub personal_stats_secs: f32,
+    /// The least a goal gives (`zone_N_point_value`).
+    pub least_points: u32,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            round_count: 1,
+            best_of: true,
+            team_room_secs: 0.0,
+            goal_secs: None,
+            replay_secs: 0.0,
+            sd_regulation_over_secs: 0.0,
+            sd_round_over_secs: 5.0,
+            round_over_secs: 15.0,
+            private_round_over_secs: 15.0,
+            post_round_over_secs: 3.0,
+            celebration_secs: 10.0,
+            personal_stats_secs: 15.0,
+            least_points: 1,
+        }
+    }
+}
+
+impl Plan {
+    /// `map`: the map's `mp_arena_rules`, `game`: the game's own, `rules`: the map's with the host's changes. A value the map
+    /// left as the game has it stays this server's.
+    fn of_map(rules: &Value, map: &Value, game: &Value) -> Self {
+        let d = Self::default();
+        let own = |key: &str| {
+            let path = format!("/round_rules/{key}");
+            if map.pointer(&path) == game.pointer(&path) { None } else { rules.pointer(&path) }
+        };
+        let secs = |key: &str, usual: f32, least: f32| own(key).and_then(Value::as_f64).map_or(usual, |x| (x as f32).max(least));
+        let whole = |key: &str| own(key).and_then(Value::as_u64);
+        let own_goal = own("point_score_celebration_time").or(own("wait_for_launch_time")).is_some();
+        let goal_secs = || rules.pointer("/round_rules/point_score_celebration_time").and_then(Value::as_f64);
+        let round_over = secs("round_over_time", 0.0, 1.0);
+        Self {
+            round_count: whole("round_count").map_or(d.round_count, |n| n.clamp(1, 99) as u32),
+            best_of: whole("rounds_played").map_or(d.best_of, |n| n != 0),
+            team_room_secs: secs("team_room_wait_time", d.team_room_secs, 0.0),
+            goal_secs: own_goal.then(goal_secs).flatten().map(|x| (x as f32).max(1.0)),
+            replay_secs: secs("point_score_replay_time", d.replay_secs, 0.0),
+            sd_regulation_over_secs: secs("sudden_death_regulation_over_time", d.sd_regulation_over_secs, 0.0),
+            sd_round_over_secs: secs("sudden_death_round_over_time", d.sd_round_over_secs, 0.0),
+            round_over_secs: if round_over > 0.0 { round_over } else { d.round_over_secs },
+            private_round_over_secs: if round_over > 0.0 { round_over } else { d.private_round_over_secs },
+            post_round_over_secs: secs("post_round_over_time", d.post_round_over_secs, 0.0),
+            celebration_secs: secs("celebration_time", d.celebration_secs, 1.0),
+            personal_stats_secs: secs("celebration_personal_stats_time", d.personal_stats_secs, 1.0),
+            least_points: 0,
+        }
+    }
 }
 
 /// What a goal is worth by how far out it was thrown from, and which goals
@@ -453,13 +607,13 @@ impl Default for Scoring {
 }
 
 impl Scoring {
-    /// Points for a goal thrown from `distance_m` out, or `None` if it
-    /// doesn't count.
-    pub fn points(&self, distance_m: f32) -> Option<u32> {
+    /// Points for a goal thrown from `distance_m` out, in the goal's scoring
+    /// `zone`, or `None` if it doesn't count. The host's close zone comes
+    /// before the goal's own zones.
+    pub fn points(&self, distance_m: f32, zone: usize) -> Option<u32> {
         if self.close_points > 0 && distance_m < self.close_m {
             return Some(self.close_points);
         }
-        let zone = super::stats::zone_of(distance_m);
         if zone == 0 && !self.two_pointers {
             return None;
         }
@@ -469,7 +623,7 @@ impl Scoring {
 
 impl Default for ArenaPublic {
     fn default() -> Self {
-        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3], scoring_public: Scoring::default(), scoring_private: Scoring::default() }
+        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3], handicap: Handicap::default(), plan: Plan::default(), scoring_public: Scoring::default(), scoring_private: Scoring::default() }
     }
 }
 
@@ -478,8 +632,17 @@ impl ArenaPublic {
         Self::from_rules_with(r, &server_arena())
     }
 
+    /// As `from_rules`, for a map with rules of its own (see `Plan::of_map`).
+    pub fn of_map(rules: &Value, map: &Value, game: &Value) -> Self {
+        Self::planned(rules, &server_arena(), Plan::of_map(rules, map, game))
+    }
+
     /// As `from_rules`, with this server's own arena values `server`.
     pub fn from_rules_with(r: &Value, server: &Value) -> Self {
+        Self::planned(r, server, Plan::default())
+    }
+
+    fn planned(r: &Value, server: &Value, plan: Plan) -> Self {
         let d = Self::default();
         let f = |v: &Value, k: &str, def: f32, lo: f32| v.get(k).and_then(Value::as_f64).map_or(def, |x| (x as f32).max(lo));
         let rr = r.get("round_rules").cloned().unwrap_or_default();
@@ -496,7 +659,9 @@ impl ArenaPublic {
             goalie_advantage: server_arena_flag("goalie_ping_advantage_public").unwrap_or(d.goalie_advantage),
             goalie_window_ms: f(r, "goalie_ping_window", d.goalie_window_ms, 0.0),
             team_voice: server_arena_flag("team_only_voice_public").unwrap_or(d.team_voice),
-            zone_points: [0, 1, 2].map(|z| r.get(format!("zone_{z}_point_value")).and_then(Value::as_u64).map_or(d.zone_points[z], |p| p.clamp(1, 99) as u32)),
+            zone_points: [0, 1, 2].map(|z| r.get(format!("zone_{z}_point_value")).and_then(Value::as_u64).map_or(d.zone_points[z], |p| p.clamp(plan.least_points.into(), 99) as u32)),
+            handicap: Handicap::from_rules(r),
+            plan,
             scoring_public: Scoring::default(),
             scoring_private: Scoring::default(),
         }
@@ -524,9 +689,98 @@ impl ArenaPublic {
     }
 }
 
+/// Every value of a balance block by its document and its path in it, as a map's scripts ask for them
+/// (`R15NetBalanceQueryExpression`). Worked out once for all matches with the same block, so that an answer is one read.
+#[derive(Default)]
+pub struct Table {
+    /// A power of two of places, at most half of them taken; a value lies at its key's place or the next free one.
+    places: Vec<(u64, echo_script::Value)>,
+}
+
+impl Table {
+    /// `also`: a document's name here, and another that scripts ask for it by.
+    pub fn of(body: &[u8], also: Option<(u64, u64)>) -> Table {
+        let mut found = Vec::new();
+        for (doc, text) in decode(body).unwrap_or_default() {
+            if let Ok(values) = serde_json::from_slice::<Value>(&text) {
+                if let Some((_, other)) = also.filter(|(name, other)| *name == doc && *other != doc) {
+                    Table::collect(other, "", &values, &mut found);
+                }
+                Table::collect(doc, "", &values, &mut found);
+            }
+        }
+        let mut places = vec![(0, echo_script::Value::None); (found.len() * 2 + 1).next_power_of_two()];
+        for (key, value) in found {
+            let mut at = key as usize & (places.len() - 1);
+            while places[at].1 != echo_script::Value::None {
+                at = (at + 1) & (places.len() - 1);
+            }
+            places[at] = (key, value);
+        }
+        Table { places }
+    }
+
+    /// A path is `round_rules|round_time`, and the game asks with its hash. Lists can't be asked for.
+    fn collect(doc: u64, path: &str, value: &Value, found: &mut Vec<(u64, echo_script::Value)>) {
+        let leaf = match value {
+            Value::Object(fields) => {
+                for (name, v) in fields {
+                    let path = if path.is_empty() { name.clone() } else { format!("{path}|{name}") };
+                    Table::collect(doc, &path, v, found);
+                }
+                return;
+            }
+            Value::Bool(b) => echo_script::Value::Flag(*b),
+            Value::String(s) => echo_script::Value::Symbol(crate::sns::symbol(s)),
+            Value::Number(n) => match n.as_i64().and_then(|i| i32::try_from(i).ok()) {
+                Some(i) => echo_script::Value::Int(i),
+                None => echo_script::Value::Real(n.as_f64().unwrap_or(0.0) as f32),
+            },
+            Value::Null | Value::Array(_) => return,
+        };
+        found.push((Table::key(doc, crate::sns::symbol(path)), leaf));
+    }
+
+    fn key(doc: u64, path: u64) -> u64 {
+        doc.rotate_left(32) ^ path
+    }
+
+    /// `doc` and `path` are the hashes of the document's name and of the path.
+    pub fn get(&self, doc: u64, path: u64) -> Option<echo_script::Value> {
+        let key = Table::key(doc, path);
+        let last = self.places.len().checked_sub(1)?;
+        let mut at = key as usize;
+        loop {
+            let (k, value) = self.places.get(at & last)?;
+            if *value == echo_script::Value::None {
+                return None;
+            }
+            if *k == key {
+                return Some(*value);
+            }
+            at += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A script's questions are answered by the hash of the path, lists and unknown paths not at all.
+    #[test]
+    fn scripts_find_values_by_path() {
+        let id = crate::sns::symbol;
+        let doc = br#"{"a": {"time": 2.5, "count": 7, "on": true, "list": [1]}}"#;
+        let t = Table::of(&encode(&[(id("rules"), doc.to_vec())]), Some((id("rules"), id("own_rules"))));
+        assert_eq!(t.get(id("rules"), id("a|time")), Some(echo_script::Value::Real(2.5)));
+        assert_eq!(t.get(id("own_rules"), id("a|time")), Some(echo_script::Value::Real(2.5)));
+        assert_eq!(t.get(id("rules"), id("a|count")), Some(echo_script::Value::Int(7)));
+        assert_eq!(t.get(id("rules"), id("a|on")), Some(echo_script::Value::Flag(true)));
+        assert_eq!(t.get(id("rules"), id("a|list")), None);
+        assert_eq!(t.get(id("other"), id("a|time")), None);
+        assert_eq!(Table::default().get(1, 2), None);
+    }
 
     /// A public match's own changes reach its scoring (VM 2026-12-19: a
     /// long shot set to 4 for one match stayed 3), this server's keys too.
@@ -534,13 +788,14 @@ mod tests {
     fn a_match_s_own_arena_changes_reach_its_scoring() {
         let mut own = Map::new();
         own.insert("mp_arena_rules".into(), serde_json::json!({"zone_2_point_value": 4, "two_point_goals_public": false, "mercy_win_point_spread": 20}));
-        let a = arena_for_match(&own).expect("changes");
+        let blocks = crate::engine::msg::blocks();
+        let a = arena_for_match(&own, &blocks).expect("changes");
         let sc = a.scoring(false);
         assert_eq!(sc.zone_points[2], 4);
-        assert_eq!(sc.points(56.0), Some(4), "a 55 m+ shot");
+        assert_eq!(sc.points(56.0, 2), Some(4), "a 55 m+ shot");
         assert!(!sc.two_pointers);
         assert_eq!(a.mercy_margin, 20);
-        assert!(arena_for_match(&Map::new()).is_none());
+        assert!(arena_for_match(&Map::new(), &blocks).is_none());
     }
 
     /// A close zone worth 1 and 2-pointers off: dunks and shots from within
@@ -548,19 +803,20 @@ mod tests {
     #[test]
     fn scoring_rules() {
         let stock = Scoring::default();
-        assert_eq!((stock.points(0.0), stock.points(5.0), stock.points(10.0), stock.points(60.0)), (Some(2), Some(2), Some(3), Some(3)));
+        let points = |sc: &Scoring, d| sc.points(d, crate::engine::stats::zone_of(d));
+        assert_eq!((points(&stock, 0.0), points(&stock, 5.0), points(&stock, 10.0), points(&stock, 60.0)), (Some(2), Some(2), Some(3), Some(3)));
         let server = serde_json::json!({"close_goal_points_public": 1, "two_point_goals_public": false, "close_goal_distance": 2.0});
         let a = ArenaPublic::default().with_scoring(&server);
         let public = a.scoring(false);
-        assert_eq!(public.points(0.0), Some(1), "a slam dunk");
-        assert_eq!(public.points(1.9), Some(1));
-        assert_eq!(public.points(2.0), None, "a 2-pointer: passes through");
-        assert_eq!(public.points(7.9), None);
-        assert_eq!(public.points(8.0), Some(3), "the arena's 8 m sphere");
+        assert_eq!(points(&public, 0.0), Some(1), "a slam dunk");
+        assert_eq!(points(&public, 1.9), Some(1));
+        assert_eq!(points(&public, 2.0), None, "a 2-pointer: passes through");
+        assert_eq!(points(&public, 7.9), None);
+        assert_eq!(points(&public, 8.0), Some(3), "the arena's 8 m sphere");
         assert_eq!(a.scoring(true), Scoring::default(), "private matches: their own keys");
         // 2-pointers off, no close zone: dunks are 2-pointers too.
         let only_threes = ArenaPublic::default().with_scoring(&serde_json::json!({"two_point_goals_private": false})).scoring(true);
-        assert_eq!((only_threes.points(0.0), only_threes.points(8.0)), (None, Some(3)));
+        assert_eq!((points(&only_threes, 0.0), points(&only_threes, 8.0)), (None, Some(3)));
     }
 
     fn arena_block() -> Vec<u8> {
@@ -572,7 +828,7 @@ mod tests {
         let c = super::super::msg::blocks();
         for (level, body) in c.balance.iter().chain(&c.balance_stock) {
             // `apply` leaves a block alone without a base or changes: build it as sent.
-            let sent = build(body, Base { echocombat: true, medigun: false, stock: false }, &Map::new()).expect("block");
+            let sent = build(body, Base { echocombat: true, medigun: false, stock: false }, None, &Map::new()).expect("block");
             let ids: Vec<i64> = decode(&sent).expect("decode").iter().map(|(id, _)| *id as i64).collect();
             assert!(ids.is_sorted(), "level {level:#x}: {ids:x?}");
         }
@@ -680,18 +936,18 @@ mod tests {
     fn echocombat_base_and_medigun_only_from_the_file() {
         let body = social_block();
         let ask_medigun: Map<String, Value> = serde_json::from_str(r#"{"mp_weapon_settings": {"medigun": {"enabled": true}}}"#).expect("json");
-        let ec = build(&body, Base { echocombat: true, medigun: false, stock: false }, &ask_medigun).expect("build");
+        let ec = build(&body, Base { echocombat: true, medigun: false, stock: false }, None, &ask_medigun).expect("build");
         let w = document(&ec, "mp_weapon_settings").expect("weapons");
         assert_eq!(w.pointer("/grenade_properties/dot/radius"), Some(&Value::from(2.5)));
         assert_eq!(w.pointer("/medigun/enabled"), Some(&Value::Bool(false)));
         let gear = document(&ec, "mp_equipment").expect("equipment").to_string();
         assert!(gear.contains("PROTOSTAR") && gear.contains("OVERCHARGE"), "EchoCombat gear list");
-        let on = build(&body, Base { echocombat: true, medigun: true, stock: false }, &Map::new()).expect("build");
+        let on = build(&body, Base { echocombat: true, medigun: true, stock: false }, None, &Map::new()).expect("build");
         let w = document(&on, "mp_weapon_settings").expect("w");
         assert_eq!(w.pointer("/medigun/enabled"), Some(&Value::Bool(true)));
         assert_eq!(w.pointer("/ability_properties/medigun/enabled"), Some(&Value::Bool(true)));
         // EchoCombat off: stock weapons, untouched block.
-        assert_eq!(build(&body, Base::default(), &Map::new()).expect("build"), body);
+        assert_eq!(build(&body, Base::default(), None, &Map::new()).expect("build"), body);
     }
 
     /// The zones' points come from the rules; stock is 2, 3, 3.

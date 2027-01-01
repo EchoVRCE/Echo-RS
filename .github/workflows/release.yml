@@ -25,6 +25,7 @@ on:
       - build.rs
       - .cargo/**
       - src/**
+      - crates/**
       - launcher/**
       - .github/workflows/release.yml
   workflow_dispatch:
@@ -90,7 +91,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
+      - run: cargo test --release --workspace
 
   windows:
     needs: [plan, test]

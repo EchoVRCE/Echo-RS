@@ -23,7 +23,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use super::walls::{Tri, Walls};
+use super::walls::doors::Surfaces;
+use super::walls::{Tri, take};
 
 pub type V3 = [f32; 3];
 
@@ -48,6 +49,16 @@ const STILL_SPIN: f32 = 1.0;
 /// The longest step taken at once (s): a late frame doesn't throw the disc
 /// further than the walls are checked.
 pub const MAX_STEP: f32 = 0.1;
+/// On a map file's walls a late frame's way is flown in pieces of so much (m), so that each looks only at the surfaces near
+/// it. In a frame on time only a disc faster than 30 m/s needs more than one.
+const PIECE: f32 = 0.25;
+const MOST_PIECES: f32 = 16.0;
+/// What finding a contact costs, in looks at a wall: beginning it, turning so many corners or faces of the body, a surface,
+/// and a corner that is through the surface's plane.
+const LOOKS_A_CONTACT: u32 = 10;
+const TURNS_A_LOOK: u32 = 4;
+const LOOKS_A_SURFACE: u32 = 2;
+const LOOKS_A_CORNER: u32 = 2;
 /// The fastest the wire's spin goes (rad/s, each axis).
 const SPIN_MAX: f32 = 140.0;
 const DISC: u64 = 0x3491_8b2b_464d_6b58;
@@ -153,6 +164,12 @@ impl Shape {
         let restitution = if friction { RESTITUTION } else if ROUND.contains(&name) { 0.3 } else { 0.6 };
         let mass = faces.iter().map(|&(n, h)| face_area(&points, n, h) * h / 3.0).sum::<f32>().max(MASS_MIN);
         Self { points, faces, reach, inner, mass, restitution, friction }
+    }
+
+    /// A map file's hull. None: its points lie in one plane.
+    pub fn of_hull(points: Vec<V3>) -> Option<Self> {
+        let shape = Self::new(0, points);
+        (shape.faces.len() >= 4).then_some(shape)
     }
 
     /// The velocity after a bounce off a surface with unit normal `n` (facing
@@ -263,9 +280,9 @@ impl Body {
     }
 
     /// How deep it is in `walls` (m).
-    pub fn depth(&self, walls: Option<&Walls>, shape: &Shape) -> f32 {
-        let tris = walls.map(|w| w.around(self.p, shape.reach + 0.05)).unwrap_or_default();
-        self.contact(shape, &tris).map_or(0.0, |c| c.deep)
+    pub fn depth<'a>(&self, walls: impl Into<Surfaces<'a>>, shape: &Shape) -> f32 {
+        let tris = walls.into().around(self.p, shape.reach + 0.05).unwrap_or_default();
+        self.contact(shape, &tris, &mut { u32::MAX }).map_or(0.0, |c| c.deep)
     }
 
     /// Whether the two objects are inside each other: how deep, and the
@@ -316,12 +333,18 @@ impl Body {
     }
 
     /// The deepest contact with `tris`: a corner of the body through a
-    /// surface, else a surface's edge or corner inside the body.
-    fn contact(&self, shape: &Shape, tris: &[Tri]) -> Option<Contact> {
+    /// surface, else a surface's edge or corner inside the body. None too when `looks` is used up.
+    fn contact(&self, shape: &Shape, tris: &[Tri], looks: &mut u32) -> Option<Contact> {
+        let (corners, faces) = (shape.points.len() as u32 / TURNS_A_LOOK, shape.faces.len() as u32 / TURNS_A_LOOK);
+        let mut done = LOOKS_A_CONTACT + corners;
         let mut best: Option<Contact> = None;
         let mut edge: Option<Contact> = None;
         let points: Vec<V3> = shape.points.iter().map(|&x| turned(self.q, x)).collect();
         for t in tris {
+            if !take(looks, done + LOOKS_A_SURFACE) {
+                return None;
+            }
+            done = 0;
             let (e1, e2) = (sub(t[1], t[0]), sub(t[2], t[0]));
             let n = cross(e1, e2);
             let l = len(n);
@@ -337,11 +360,13 @@ impl Body {
             if off > shape.reach {
                 continue;
             }
+            done = corners;
             for &x in &points {
                 let deep = -(off + dot(x, n));
                 if deep <= best.as_ref().map_or(0.0, |b| b.deep) {
                     continue;
                 }
+                done += LOOKS_A_CORNER;
                 // Through the surface itself, not past its edge.
                 let y = add(from, x, 1.0);
                 let (d11, d12, d22, y1, y2) = (dot(e1, e1), dot(e1, e2), dot(e2, e2), dot(y, e1), dot(y, e2));
@@ -353,6 +378,7 @@ impl Body {
             }
             let at = sub(super::walls::closest(t, self.p), self.p);
             if len(at) < shape.reach && len(at) > 1e-5 {
+                done += faces;
                 let own = turned([-self.q[0], -self.q[1], -self.q[2], self.q[3]], at);
                 let least = shape.faces.iter().map(|f| (f.1 - dot(f.0, own), f.0)).min_by(|a, b| a.0.total_cmp(&b.0));
                 if let Some((deep, face)) = least
@@ -366,22 +392,50 @@ impl Body {
     }
 
     /// Move on by `dt` seconds, turning, off `walls`, until it rests.
-    pub fn fly(&mut self, walls: Option<&Walls>, shape: &Shape, dt: f32) {
-        let touched = self.glide(walls, shape, dt);
-        if len(self.v) < if touched { REST_SPEED } else { STILL } {
-            self.v = [0.0; 3];
-            if touched || len(self.w) < STILL_SPIN {
-                self.w = [0.0; 3];
+    pub fn fly<'a>(&mut self, walls: impl Into<Surfaces<'a>>, shape: &Shape, dt: f32) {
+        let walls = walls.into();
+        let dt = dt.clamp(0.0, MAX_STEP);
+        self.make_way(walls, shape);
+        let pieces = if walls.counted() { (len(self.v) * dt / PIECE).ceil().clamp(1.0, MOST_PIECES) } else { 1.0 };
+        for _ in 0..pieces as usize {
+            let touched = self.glide(walls, shape, dt / pieces);
+            if len(self.v) < if touched { REST_SPEED } else { STILL } {
+                self.v = [0.0; 3];
+                if touched || len(self.w) < STILL_SPIN {
+                    self.w = [0.0; 3];
+                }
+            }
+            if walls.used_up() {
+                break;
             }
         }
     }
 
+    /// Off a wall that ran over it since the last frame. Whether one did.
+    pub fn make_way(&mut self, walls: Surfaces, shape: &Shape) -> bool {
+        let Some(caught) = walls.caught(self.p, |n| self.extent(shape, n.map(|x| -x))) else { return false };
+        let against = sub(self.v, caught.speed);
+        if dot(against, caught.n) < 0.0 {
+            self.v = add(caught.speed, shape.bounce(against, caught.n), 1.0);
+        }
+        if walls.is_free(self.p, caught.at, shape.reach) {
+            self.p = caught.at;
+        } else if let Some(beside) = walls.beside(self.p, shape.reach).into_iter().find(|to| walls.is_free(self.p, *to, 0.0)) {
+            // Between the moving wall and another: squeezed out at the side.
+            self.p = beside;
+        }
+        true
+    }
+
     /// The same without coming to rest (something still drives it). Whether
     /// it touched a surface.
-    pub fn glide(&mut self, walls: Option<&Walls>, shape: &Shape, dt: f32) -> bool {
+    pub fn glide<'a>(&mut self, walls: impl Into<Surfaces<'a>>, shape: &Shape, dt: f32) -> bool {
+        let walls = walls.into();
         let dt = dt.clamp(0.0, MAX_STEP);
-        let start = self.p;
-        let tris = walls.map(|w| w.around(self.p, shape.reach + len(self.v) * dt + 0.05)).unwrap_or_default();
+        let (start, before) = (self.p, *self);
+        // Where a map file has so many walls that a frame can't look at them all, the body waits for the next. It never
+        // flies through what wasn't looked at.
+        let Some(tris) = walls.around(self.p, shape.reach + len(self.v) * dt + 0.05) else { return false };
         let mut touched = false;
         if tris.is_empty() {
             self.p = add(self.p, self.v, dt);
@@ -394,13 +448,18 @@ impl Body {
                 self.p = add(self.p, self.v, h);
                 self.q = spun(self.q, self.w, h);
                 for _ in 0..4 {
-                    let Some(c) = self.contact(shape, &tris) else { break };
+                    let Some(c) = walls.work(u32::MAX, |looks| self.contact(shape, &tris, looks)) else { break };
                     touched = true;
                     self.hit(walls, shape, &c, h);
                 }
             }
             // Pushed through something thin after all: back out.
-            if walls.is_some_and(|w| w.blocked(start, self.p, 0.0)) {
+            let through = walls.blocked(start, self.p, 0.0);
+            if walls.used_up() {
+                *self = before;
+                return false;
+            }
+            if through {
                 self.p = start;
                 self.v = self.v.map(|x| -x * shape.restitution);
             }
@@ -413,7 +472,15 @@ impl Body {
         touched
     }
 
-    fn hit(&mut self, walls: Option<&Walls>, shape: &Shape, c: &Contact, h: f32) {
+    fn hit(&mut self, walls: Surfaces, shape: &Shape, c: &Contact, h: f32) {
+        // Against a wall that moves, what counts is how fast they meet.
+        let wall = walls.speed_at(add(self.p, c.at, 1.0), c.deep);
+        self.v = sub(self.v, wall);
+        self.hit_standing(walls, shape, c, h);
+        self.v = add(self.v, wall, 1.0);
+    }
+
+    fn hit_standing(&mut self, walls: Surfaces, shape: &Shape, c: &Contact, h: f32) {
         let into = -dot(self.v, c.n);
         let mut deep = c.deep;
         if into >= REST_SPEED {
@@ -441,7 +508,7 @@ impl Body {
         if deep > 0.0 {
             let out = c.n.map(|x| x * (deep + 1e-4));
             // Between two surfaces closer than it is wide: it stays.
-            if walls.is_none_or(|w| w.first_hit(self.p, out).is_none()) {
+            if walls.first_hit(self.p, out).is_none() {
                 self.p = add(self.p, out, 1.0);
             }
         }
@@ -562,7 +629,7 @@ mod tests {
                             b.fly(Some(w), shape, 1.0 / 120.0);
                             assert!(!w.blocked(was, b.p, 0.0), "through a wall: {was:?} -> {b:?}");
                             assert!(w.contains(b.p), "left the level: {b:?}");
-                            let deep = b.contact(shape, &w.around(b.p, shape.reach)).map_or(0.0, |c| c.deep);
+                            let deep = b.contact(shape, &w.around(b.p, shape.reach), &mut { u32::MAX }).map_or(0.0, |c| c.deep);
                             frames += 1;
                             inside += i32::from(deep > 0.005);
                             worst = worst.max(deep);

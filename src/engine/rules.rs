@@ -239,6 +239,11 @@ impl Rules {
         self.v[ROW_GOALIE_PING] != 0
     }
 
+    /// The rule whose setting has this name.
+    pub fn named(setting: u64) -> Option<usize> {
+        RULES.iter().position(|r| r.var == setting)
+    }
+
     pub fn index(page: u32, row: u32) -> Option<usize> {
         RULES.iter().position(|r| r.page == page && r.row == row)
     }

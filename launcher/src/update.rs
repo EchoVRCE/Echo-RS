@@ -133,7 +133,8 @@ fn read_release(text: &str, beta: bool) -> Result<(String, String, String), Stri
         .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(asset_name())))
         .ok_or_else(|| format!("the newest release ({tag}) has no {}", asset_name()))?;
     let url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
-    if !url.starts_with(DOWNLOAD_PREFIX) {
+    // GitHub answers with `EchoVRCE`: capitals don't matter in its addresses.
+    if !url.get(..DOWNLOAD_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(DOWNLOAD_PREFIX)) {
         return Err("unexpected download address".into());
     }
     Ok((tag, asset["updated_at"].as_str().unwrap_or("").to_string(), url))
@@ -332,6 +333,23 @@ mod tests {
         assert_eq!(read_release(&r, true).expect("beta").0, "Beta 0.8.8 (5d29791)");
         assert_eq!(read_release(&r, false).expect("release").0, "beta-build");
         assert!(read_release(&r.replace("https://github.com/echovrce/", "https://example.com/"), true).is_err());
+    }
+
+    /// GitHub writes the organisation as `EchoVRCE` in its answers, whatever
+    /// the request said.
+    #[test]
+    fn github_s_own_spelling_of_the_address_is_accepted() {
+        let read = |address: &str| {
+            let r = serde_json::json!({
+                "tag_name": "v0.9.6",
+                "assets": [{ "name": asset_name(), "updated_at": "2026-12-30T09:26:51Z", "browser_download_url": format!("{address}v0.9.6/{}", asset_name()) }],
+            });
+            read_release(&r.to_string(), false)
+        };
+        let url = read("https://github.com/EchoVRCE/Echo-RS/releases/download/").expect("GitHub's spelling").2;
+        assert!(url.starts_with("https://github.com/EchoVRCE/"), "the address is used as GitHub gave it");
+        assert!(read("https://github.com/EchoVRCE-other/Echo-RS/releases/download/").is_err());
+        assert!(read("https://example.com/EchoVRCE/Echo-RS/releases/download/").is_err());
     }
 
     /// Switching drops what was downloaded for the other channel's sake only

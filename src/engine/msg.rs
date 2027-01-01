@@ -570,27 +570,34 @@ pub fn blocks() -> std::sync::Arc<Blocks> {
     {
         return b.clone();
     }
-    let built = std::sync::Arc::new(build_blocks());
+    let built = std::sync::Arc::new(blocks_of(&BALANCE_LEVELS.map(|level| (level, captured_balance(level))), None));
     *B.write().expect("blocks") = Some((generation, built.clone()));
     built
 }
 
-fn build_blocks() -> Blocks {
+/// The levels with a captured balance block.
+pub const BALANCE_LEVELS: [u64; 6] =
+    [LEVEL_SOCIAL, LEVEL_ARENA, super::combat::LEVEL_DYSON, super::combat::LEVEL_COMBUSTION, super::combat::LEVEL_FISSION, super::combat::LEVEL_GAUSS];
+
+/// The block of one of `BALANCE_LEVELS`, as captured.
+pub fn captured_balance(level: u64) -> Vec<u8> {
+    hex(match level {
+        LEVEL_SOCIAL => include_str!("data/balance_settings_mass_update.hex"),
+        LEVEL_ARENA => include_str!("data/balance_settings_arena_4bbc.hex"),
+        super::combat::LEVEL_DYSON => include_str!("data/combat_dyson_balance.hex"),
+        super::combat::LEVEL_COMBUSTION => include_str!("data/combat_combustion_balance.hex"),
+        super::combat::LEVEL_FISSION => include_str!("data/combat_fission_balance.hex"),
+        _ => include_str!("data/combat_gauss_balance.hex"),
+    })
+}
+
+/// What clients get of these captured blocks, by level.
+/// `weapons`: a map's changes to `mp_weapon_settings`.
+pub fn blocks_of(captured: &[(u64, Vec<u8>)], weapons: super::balance::Changes) -> Blocks {
     use super::balance::{apply, apply_stock};
-    let raw = |l: u64| -> Vec<u8> {
-        match l {
-            LEVEL_SOCIAL => hex(include_str!("data/balance_settings_mass_update.hex")),
-            LEVEL_ARENA => hex(include_str!("data/balance_settings_arena_4bbc.hex")),
-            super::combat::LEVEL_DYSON => hex(include_str!("data/combat_dyson_balance.hex")),
-            super::combat::LEVEL_COMBUSTION => hex(include_str!("data/combat_combustion_balance.hex")),
-            super::combat::LEVEL_FISSION => hex(include_str!("data/combat_fission_balance.hex")),
-            _ => hex(include_str!("data/combat_gauss_balance.hex")),
-        }
-    };
-    let levels = [LEVEL_SOCIAL, LEVEL_ARENA, super::combat::LEVEL_DYSON, super::combat::LEVEL_COMBUSTION, super::combat::LEVEL_FISSION, super::combat::LEVEL_GAUSS];
     // Clients play with these values; the host's changes are merged in.
-    let balance: Vec<(u64, Vec<u8>)> = levels.iter().map(|&l| (l, apply(raw(l)))).collect();
-    let balance_stock = levels.iter().map(|&l| (l, apply_stock(raw(l)))).collect();
+    let balance: Vec<(u64, Vec<u8>)> = captured.iter().map(|(l, body)| (*l, apply(body.clone(), weapons))).collect();
+    let balance_stock = captured.iter().map(|(l, body)| (*l, apply_stock(body.clone(), weapons))).collect();
     let rules = balance.iter().find(|(l, _)| *l == LEVEL_ARENA).and_then(|(_, b)| super::balance::document(b, "mp_arena_rules"));
     let server = super::balance::server_arena();
     let arena_public = rules.as_ref().map(super::balance::ArenaPublic::from_rules).unwrap_or_default();
@@ -600,11 +607,6 @@ fn build_blocks() -> Blocks {
 
 pub fn arena_public() -> super::balance::ArenaPublic {
     blocks().arena_public
-}
-
-/// A private match's starting rules, from the `mp_arena_rules` clients get.
-pub fn arena_private_rules() -> super::rules::Rules {
-    blocks().arena_private.clone()
 }
 
 fn private_arena(level: u64, mode: u64) -> bool {
@@ -637,6 +639,14 @@ pub fn ids_reply(level: u64, session_level: u64, mode: u64) -> Option<&'static [
         return Some(captured().social_ids_sent.as_slice());
     }
     ids_response(level, session_level, mode)
+}
+
+/// The names and handles of an IdsResponse (`[level][names u64 * n][handles u16 * n]`).
+pub fn ids_entries(body: &[u8]) -> Vec<(u64, u16)> {
+    let rest = body.get(8..).unwrap_or_default();
+    let (names, handles) = rest.split_at(rest.len() / 10 * 8);
+    let handles = handles.chunks_exact(2).map(|h| u16::from_le_bytes([h[0], h[1]]));
+    names.chunks_exact(8).map(|n| u64::from_le_bytes(n.try_into().unwrap_or([0; 8]))).zip(handles).collect()
 }
 
 /// The net handle this server gives `actor` in the social lobby (its
@@ -748,6 +758,12 @@ pub fn var_raw(payload: &[u8], hash: u64) -> Option<u64> {
     payload[30..].chunks_exact(16).find_map(|r| {
         (u64::from_le_bytes(r[..8].try_into().ok()?) == hash).then(|| u64::from_le_bytes(r[8..].try_into().unwrap_or([0; 8])))
     })
+}
+
+/// The variables of a replicated-vars payload.
+pub fn vars_of(payload: &[u8]) -> Vec<(u64, u64)> {
+    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+    payload.get(30..).unwrap_or_default().chunks_exact(16).map(|r| (word(&r[..8]), word(&r[8..]))).collect()
 }
 
 pub fn with_f32(value: u64, v: f32) -> u64 {

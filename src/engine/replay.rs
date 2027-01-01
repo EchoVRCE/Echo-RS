@@ -163,6 +163,19 @@ impl Default for Xf {
     }
 }
 
+/// The hand a held disc is in (right: true): the nearer one, but `was`, the
+/// one it was in, unless the other is clearly nearer.
+pub fn disc_hand(disc: [f32; 3], l: [f32; 3], r: [f32; 3], was: Option<bool>) -> bool {
+    const CLEARLY: f32 = 0.08;
+    let off = |h: [f32; 3]| (0..3).map(|i| (h[i] - disc[i]).powi(2)).sum::<f32>().sqrt();
+    let (l, r) = (off(l), off(r));
+    match was {
+        Some(true) => r <= l + CLEARLY,
+        Some(false) => r + CLEARLY < l,
+        None => r < l,
+    }
+}
+
 /// A player's API stats, as the Echo API (and Spark) count them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -196,6 +209,8 @@ pub struct PlayerFrame {
     pub rhand: Xf,
     pub vel: [f32; 3],
     pub possession: bool,
+    /// The hand the disc is in (right: true).
+    pub disc_hand: Option<bool>,
     pub stunned: bool,
     pub ping: u16,
     pub stats: Stats,
@@ -294,6 +309,9 @@ const GZIP: u8 = 1;
 /// arena frame (points, what hands hold) only for that map, and frames here
 /// are always laid out so: every arena level is written as it.
 const MAP_ARENA: u8 = 2;
+/// What a hand holds, as Spark's files say it.
+const HOLDS_NONE: u8 = 255;
+const HOLDS_DISC: u8 = 253;
 /// After the chunks, for the replay bot (the viewer reads only the chunks
 /// the header lists): the summary JSON, its length (u32), then this.
 pub const SUMMARY_MAGIC: &[u8; 4] = b"ERSS";
@@ -407,6 +425,7 @@ struct Held {
     at: [[f32; 3]; 4],
     vel: [f32; 3],
     ping: i32,
+    holding: [u8; 2],
     stats: Stats,
     /// Given.
     src_at: [[f32; 3]; 4],
@@ -598,7 +617,12 @@ impl Encoder {
                 if new || p.stats != h.src_stats {
                     state |= 32;
                 }
-                if new || i32::from(p.ping) != h.ping {
+                let holding = match p.disc_hand {
+                    Some(false) => [HOLDS_DISC, HOLDS_NONE],
+                    Some(true) => [HOLDS_NONE, HOLDS_DISC],
+                    None => [HOLDS_NONE; 2],
+                };
+                if new || i32::from(p.ping) != h.ping || holding != h.holding {
                     state |= 64;
                 }
                 if new || p.vel != h.src_vel {
@@ -630,7 +654,10 @@ impl Encoder {
                     let dp = (i32::from(p.ping) - h.ping).clamp(-32_768, 32_767) as i16;
                     o.extend(dp.to_le_bytes());
                     o.extend([0u8; 2]); // packet loss: not known
-                    o.extend([255u8, 255]); // what each hand holds: not known
+                    // The disc only: what else a hand holds (a player, the
+                    // arena itself) is not known.
+                    o.extend(holding);
+                    h.holding = holding;
                     h.ping += i32::from(dp);
                 }
                 if state & 128 != 0 {
@@ -873,7 +900,7 @@ impl Recorder {
             warn!(dir = %s.dir.display(), error = %e, "replay: no folder");
             return None;
         }
-        prune(&s.dir, s.keep_days);
+        prune(&s.dir, "butter", s.keep_days);
         let path = s.dir.join(format!("{}_{lobby}.butter", chrono_like_stamp()));
         let (tx, rx) = mpsc::channel::<Msg>();
         let p = path.clone();
@@ -915,16 +942,20 @@ impl Drop for Recorder {
     }
 }
 
-fn unix_ms() -> i64 {
+pub fn unix_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
+
+// ── One throw at a time ─────────────────────────────────────────────────────
 
 fn write_thread(header: Header, interval: u16, rx: mpsc::Receiver<Msg>, path: PathBuf) {
     let mut enc = Encoder::new(interval);
     let mut end = None;
     for m in rx.iter() {
         match m {
-            Msg::Frame(f, at) => enc.frame(&f, at),
+            Msg::Frame(f, at) => {
+                enc.frame(&f, at);
+            }
             Msg::End(s, ms) => {
                 end = Some((s, ms));
                 break;
@@ -969,7 +1000,7 @@ fn file_name(p: &std::path::Path) -> String {
 }
 
 /// Deletes replays older than `days` (0: none).
-fn prune(dir: &std::path::Path, days: u32) {
+fn prune(dir: &std::path::Path, kind: &str, days: u32) {
     if days == 0 {
         return;
     }
@@ -977,7 +1008,7 @@ fn prune(dir: &std::path::Path, days: u32) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let p = e.path();
-        if p.extension().is_some_and(|x| x == "butter")
+        if p.extension().is_some_and(|x| x == kind)
             && let Ok(m) = e.metadata()
             && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > max)
         {
@@ -1004,7 +1035,7 @@ pub fn signature(secret: &str, key_id: &str, unix: u64, body: &[u8]) -> String {
     hex_lower(&mac.finalize().into_bytes())
 }
 
-fn hex_lower(b: &[u8]) -> String {
+pub fn hex_lower(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -1225,6 +1256,15 @@ pub mod tests {
     }
 
     #[test]
+    fn the_disc_is_in_the_nearer_hand() {
+        let (l, r) = ([0.0; 3], [1.0, 0.0, 0.0]);
+        let at = |x: f32, was| disc_hand([x, 0.0, 0.0], l, r, was);
+        assert!(!at(0.1, None) && at(0.9, None));
+        assert!(!at(0.52, Some(false)) && at(0.48, Some(true)), "level: stays where it was");
+        assert!(at(0.9, Some(false)) && !at(0.1, Some(true)), "passed to the other hand");
+    }
+
+    #[test]
     fn keys_and_urls_are_checked() {
         let (id, secret) = parse_key("erk_host1234.0123456789abcdef0123456789abcdef").unwrap();
         assert_eq!((id.as_str(), secret.len()), ("host1234", 32));
@@ -1269,6 +1309,14 @@ pub mod tests {
         pub last_scorer: Option<String>,
         /// (team, name, id, head, head rotation, left hand, stats goals, saves, ping)
         pub players: Vec<(u8, String, i64, [f32; 3], [f32; 4], [f32; 3], u32, u32, i32)>,
+        /// What each hand holds, by player id.
+        pub holding: std::collections::HashMap<i64, [u8; 2]>,
+    }
+
+    impl ReadFrame {
+        pub fn holding_of(&self, id: i64) -> Option<[u8; 2]> {
+            self.holding.get(&id).copied()
+        }
     }
 
     pub fn read(b: &[u8]) -> Read {
@@ -1385,8 +1433,10 @@ pub mod tests {
                         if st & 64 != 0 {
                             let s = r(6);
                             ping += i32::from(i16::from_le_bytes([s[0], s[1]]));
+                            f.holding.insert(id, [s[4], s[5]]);
                         } else {
                             assert!(old.is_some(), "the reader would fail: no ping and no last frame");
+                            f.holding.insert(id, last.as_ref().unwrap().holding[&id]);
                         }
                         if st & 128 != 0 {
                             v3(&mut r);
@@ -1477,6 +1527,7 @@ pub mod tests {
             rhand: at(0.25),
             vel: [1.0, 0.0, 0.9],
             possession: slot == 0 && t > 2.0,
+            disc_hand: (slot == 0 && t > 2.0 && t < 6.0).then_some(t < 4.0),
             stunned: false,
             ping: 30 + slot,
             stats: Stats { goals: u32::from(t > 5.0 && slot == 0), saves: u32::from(t > 7.0 && slot == 2), ..Default::default() },
@@ -1528,6 +1579,12 @@ pub mod tests {
             assert_eq!(f.players.len(), s.players.len());
             for (p, q) in f.players.iter().zip(&s.players) {
                 assert_eq!(p.1, q.name);
+                let hand = match q.disc_hand {
+                    None => [255, 255],
+                    Some(false) => [253, 255],
+                    Some(true) => [255, 253],
+                };
+                assert_eq!(f.holding[&p.2], hand, "what {} holds", q.name);
                 assert_eq!((p.6, p.7, p.8), (q.stats.goals, q.stats.saves, i32::from(q.ping)));
                 for k in 0..3 {
                     worst = worst.max((p.3[k] - q.head.pos[k]).abs()).max((p.5[k] - q.lhand.pos[k]).abs());
@@ -1544,4 +1601,15 @@ pub mod tests {
         assert!(worst < 0.02, "worst position error {worst} m");
         println!("600 frames, 4 players: {} bytes", bytes.len());
     }
+
+    fn flying(n: usize, held: bool, vel: [f32; 3]) -> Frame {
+        Frame {
+            status: status::PLAYING,
+            clock: 300.0 - n as f32 / 60.0,
+            disc: Some(Disc { xf: Xf::default(), vel }),
+            players: vec![PlayerFrame { slot: 1, id: 77, name: "Ann".into(), disc_hand: held.then_some(true), ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
 }

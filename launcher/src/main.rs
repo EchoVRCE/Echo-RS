@@ -2062,7 +2062,7 @@ impl App {
                 let r = &mut self.setup.replays;
                 ui.checkbox(&mut r.on, RichText::new("Record arena matches").strong());
                 ui.indent("replays-on", |ui| {
-                    hint(ui, "Each match is saved as a .butter file, which opens in the Demo Viewer and Spark: about 170 KB a minute of play.");
+                    hint(ui, "Each match is saved as a .butter file, which opens in the Demo Viewer and Spark: about 170 KB a minute of play. Leave this on if you host with Apollo (a central.json).");
                 });
                 if r.on {
                     ui.add_space(4.0);

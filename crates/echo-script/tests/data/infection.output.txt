@@ -1,0 +1,8 @@
+1.042	R15NetChangeTeamNode	userid=s:0000000000000002 newteamid=i:0
+1.042	R15NetChangeTeamNode	userid=s:0000000000000001 newteamid=i:1
+2.008	R15NetChangeTeamNode	userid=s:0000000000000002 newteamid=i:1
+4.008	R15NetChangeTeamNode	userid=s:0000000000000003 newteamid=i:1
+4.142	R15NetSetInt	name=s:106516574bb779dc value=i:1
+	event 6eb64549b82e85ae
+19.149	R15NetReturnToLobbyNode	
+end	faults 0

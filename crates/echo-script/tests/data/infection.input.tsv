@@ -1,0 +1,12 @@
+# Nobody hunts before the third player is there; then all begin as blue. With this test's seed player 1 hunts first.
+0	player	1	0
+0	player	2	1
+120	player	3	0
+# A hunted player kills another one: nothing happens.
+200	killed	2	3
+220	respawn	2
+240	killed	2	1
+260	respawn	2
+# The last one gets caught by the second.
+480	killed	3	2
+2400	end

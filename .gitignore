@@ -43,3 +43,7 @@ desktop.ini
 /launcher/target/
 /dist/
 launcher-setup.json
+
+# A host's own key for Apollo, and matches that wait to be sent
+central.json
+/central-waiting/

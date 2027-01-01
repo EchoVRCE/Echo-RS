@@ -330,8 +330,8 @@ fn station_vars(level: u64) -> Option<(u16, &'static [(u64, u64); 120])> {
 /// An ability station's events (server-only, from the client using it): used,
 /// and ready again 30 s or more later. Native's server sets the station's var
 /// to 0 and back to 1 on them.
-const ABILITY_USED: u64 = 0xea7a_6e23_ed5c_ace2;
-const ABILITY_READY: u64 = 0x8a4a_9239_b3d3_06ac;
+pub const ABILITY_USED: u64 = 0xea7a_6e23_ed5c_ace2;
+pub const ABILITY_READY: u64 = 0x8a4a_9239_b3d3_06ac;
 /// One station's (net handle, var) per map. The others' vars come from it by
 /// the handle hash (`tools/gen_combat_vars.barrier_var`), which gives every
 /// recorded pair exactly (Dyson 0x95 and 0x97, Fission 0xdc and 0xdd, Gauss
@@ -413,7 +413,6 @@ fn payload_feedback(old: (u16, u8, u8, i8), new: (u16, u8, u8, i8), handle: u16,
     let (os, oa, od, odir) = old;
     let (s, a, d, dir) = new;
     let ev = |sym| Out::Event(sym, OBJECT_MODULE, handle, FILTER_ALL);
-    let from = |sym| Out::Reliable(COMPONENT_EVENT, component_event_from(sym, OBJECT_MODULE, handle, FILTER_ALL, origin).to_vec());
     let mut v = Vec::new();
     if (a > 0) != (oa > 0) || (a > 0 && (d > 0) != (od > 0)) {
         v.push(ev(EV_PAYLOAD_CLAIM));
@@ -424,24 +423,30 @@ fn payload_feedback(old: (u16, u8, u8, i8), new: (u16, u8, u8, i8), handle: u16,
     if dir == -1 && odir != -1 {
         v.push(ev(EV_PAYLOAD_REVERSING));
     }
-    if a > 0 && d == 0 {
-        if !(oa > 0 && od == 0) {
-            v.push(from(EV_PAYLOAD_MOBILIZED));
-        } else if a > oa && a >= 2 {
-            v.push(ev(EV_PAYLOAD_ACCELERATED));
-        }
+    if a > oa && a >= 2 && d == 0 && oa > 0 && od == 0 {
+        v.push(ev(EV_PAYLOAD_ACCELERATED));
     }
-    if a > 0 && d > 0 && !(oa > 0 && od > 0) {
-        v.push(from(EV_PAYLOAD_CONTESTED));
-    }
+    v.extend(claim_feedback((oa, od), (a, d), handle, origin));
     v
 }
 
-/// `FISSION_PAYLOAD_EVENTS` and the rest for trackpoints `from` (exclusive)
-/// to `to`, in native's order.
-fn fission_track_events(from: u16, to: u16, payload: u16) -> Vec<Out> {
+/// Those of them that no script on the payload sends: attackers alone take it, or defenders join them. `old`, `new`:
+/// attackers and defenders on it.
+fn claim_feedback(old: (u8, u8), new: (u8, u8), handle: u16, origin: u32) -> Option<Out> {
+    let kind = |(attackers, defenders)| (attackers > 0, attackers > 0 && defenders > 0);
+    let sym = match kind(new) {
+        now if !now.0 || now == kind(old) => return None,
+        (_, true) => EV_PAYLOAD_CONTESTED,
+        _ => EV_PAYLOAD_MOBILIZED,
+    };
+    Some(Out::Reliable(COMPONENT_EVENT, component_event_from(sym, OBJECT_MODULE, handle, FILTER_ALL, origin).to_vec()))
+}
+
+/// `FISSION_PAYLOAD_EVENTS` and the rest for the trackpoints `passed`, in
+/// native's order.
+fn fission_track_events(passed: &[u16], payload: u16) -> Vec<Out> {
     let mut v = Vec::new();
-    for tp in from.saturating_add(1)..=to {
+    for &tp in passed {
         if let Some(&(_, sym)) = FISSION_PAYLOAD_EVENTS.iter().find(|(t, _)| *t == tp) {
             v.push(Out::Event(sym, OBJECT_MODULE, payload, FILTER_ALL));
         }
@@ -463,7 +468,7 @@ fn fission_track_events(from: u16, to: u16, payload: u16) -> Vec<Out> {
 }
 /// Rounds a team must win on a capture map. Native Dyson played two rounds,
 /// orange won both and the match ended (`round_count` 1 notwithstanding):
-/// first to two is the guess that fits.
+/// first to two is the guess that fits. A map's file may say another number.
 const CAPTURE_ROUNDS_TO_WIN: u8 = 2;
 /// Native Dyson: the capture volume is reset this long before the round begins.
 const CAPTURE_RESET_BEFORE: f32 = 5.0;
@@ -475,14 +480,14 @@ const CLAIM_RADIUS: f32 = 3.5;
 /// 10 bits][hand 7 bits][hand 7 bits]`, each hand the touch entry it holds
 /// (the level's count for none: Gauss 110, Fission 109).
 pub const TOUCH_STATE: u64 = h("SR15NetTouchStateEvent");
-/// Whether a touch state has a hand on the payload: its slot, and so.
-pub fn payload_touch(d: &[u8]) -> Option<(u8, bool)> {
+/// Whether a touch state has a hand on the payload (touch entry `payload`): its slot, and so.
+pub fn payload_touch(d: &[u8], payload: u8) -> Option<(u8, bool)> {
     if d.len() < 12 {
         return None;
     }
     let w = (u32::from(d[9]) | u32::from(d[10]) << 8 | u32::from(d[11]) << 16) >> 2;
     let hands = [(w & 0x7f) as u8, ((w >> 7) & 0x7f) as u8];
-    Some((d[4], hands.contains(&PAYLOAD_TOUCH)))
+    Some((d[4], hands.contains(&payload)))
 }
 
 /// The payload's touch entry on both maps. Native counts a player on the
@@ -600,6 +605,33 @@ const PRESS_BLUE: [u64; 2] = [0x3385_8102_e739_ba43, 0x08ff_93fa_3cd5_af29]; // 
 const PRESS_RED: [u64; 2] = [0xc332_6362_3163_27ef, 0xc222_4056_9ae0_5c69]; // ... _red_score
 const PRESS_MINUTES: [u64; 2] = [0x5835_46d4_f9cf_1835, 0x634f_542c_2223_0d5f]; // nevt_increment / decrement_round_time_minutes
 const PRESS_SECONDS: [u64; 2] = [0x582b_4ad9_e3d5_1935, 0x6351_5821_3839_0c5f]; // ... _seconds
+const ROUND_WIN_BLUE: u64 = echo_script::symbol("nevt_cbt_round_win_blue");
+const ROUND_WIN_ORANGE: u64 = echo_script::symbol("nevt_cbt_round_win_orange");
+const GAME_WIN_BLUE: u64 = echo_script::symbol("nevt_cbt_game_win_blue");
+const GAME_WIN_ORANGE: u64 = echo_script::symbol("nevt_cbt_game_win_orange");
+const FORCE_START_END: u64 = echo_script::symbol("nevt_force_start_end");
+const FORCE_START_ROUND: u64 = echo_script::symbol("nevt_force_start_round");
+const MIDGAME_RESTART: u64 = echo_script::symbol("nevt_match_midgame_restart_request");
+const MATCH_RESTART: u64 = echo_script::symbol("nevt_match_restart_request");
+/// What a map's scripts may ask of these rules ([`Combat::request`]).
+pub const REQUESTS: [u64; 16] = [
+    ROUND_WIN_BLUE,
+    ROUND_WIN_ORANGE,
+    GAME_WIN_BLUE,
+    GAME_WIN_ORANGE,
+    FORCE_START_END,
+    FORCE_START_ROUND,
+    MIDGAME_RESTART,
+    MATCH_RESTART,
+    PRESS_BLUE[0],
+    PRESS_BLUE[1],
+    PRESS_RED[0],
+    PRESS_RED[1],
+    PRESS_MINUTES[0],
+    PRESS_MINUTES[1],
+    PRESS_SECONDS[0],
+    PRESS_SECONDS[1],
+];
 /// `nevt_sfx_prv_match_settings_change`: native sends it on every press.
 const EV_SETTING_SOUND: u64 = 0x565a_200a_f9a1_1f49;
 const MAX_UNLOCK: u32 = 99;
@@ -639,6 +671,13 @@ pub enum Winner {
     Draw,
 }
 
+#[path = "cart.rs"]
+pub mod cart;
+#[path = "course.rs"]
+pub mod course;
+pub use course::Course;
+use course::Movers;
+
 /// A message for every joined client.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Out {
@@ -662,11 +701,12 @@ pub enum Out {
 
 /// What native's level scripts do that the server repeats: a client's
 /// server-only event sets level vars; barriers drive vars of their own.
+#[derive(Clone)]
 struct Script {
     /// (event symbol, module, handle) -> (var, value).
     reflexes: Vec<(u64, u64, u16, u64, u64)>,
-    /// (barrier handle, var): the var is 0 while a barrier of its set is down.
-    barrier_vars: Vec<(u16, u64)>,
+    /// (barrier handle, var, its values up and down): the var is at `down` while a barrier of its set is.
+    barrier_vars: Vec<(u16, u64, [u32; 2])>,
     /// Level vars set so far (sent with the mode's own).
     set: Vec<(u64, u64)>,
     down: Vec<u16>,
@@ -693,7 +733,7 @@ impl Script {
         let barrier_vars = lines(barrier)
             .filter_map(|l| {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                Some((hex64(w.first()?)? as u16, hex64(w.get(1)?)?))
+                Some((hex64(w.first()?)? as u16, hex64(w.get(1)?)?, [1, 0]))
             })
             .collect();
         Self { reflexes, barrier_vars, set: Vec::new(), down: Vec::new() }
@@ -713,18 +753,19 @@ impl Script {
     fn vars(&self, v: &mut Vec<(u64, Val)>) {
         v.extend(self.set.iter().map(|&(k, x)| (k, Val::Raw(x))));
         let mut seen: Vec<u64> = Vec::new();
-        for &(_, var) in &self.barrier_vars {
+        for &(_, var, [up, down]) in &self.barrier_vars {
             if seen.contains(&var) {
                 continue;
             }
             seen.push(var);
-            let down = self.barrier_vars.iter().any(|&(h, k)| k == var && self.down.contains(&h));
-            v.push((var, Val::Lo32(u32::from(!down))));
+            let broken = self.barrier_vars.iter().any(|&(h, k, _)| k == var && self.down.contains(&h));
+            v.push((var, Val::Lo32(if broken { down } else { up })));
         }
     }
 }
 
-struct Track {
+#[derive(Clone)]
+pub struct Track {
     /// (trackpoint, metres, position)
     points: Vec<(u16, f32, [f32; 3])>,
     /// Each point's own rotation (the level's), which the payload takes there.
@@ -876,9 +917,9 @@ impl Track {
         [0, 1, 2].map(|k| a.2[k] + (b.2[k] - a.2[k]) * t)
     }
 
-    /// The furthest trackpoint at or before `d`.
-    fn trackpoint(&self, d: f32) -> u16 {
-        self.points.iter().take_while(|e| e.1 <= d).last().map_or(0, |e| e.0)
+    /// The place in `points` of the furthest trackpoint at or before `d`.
+    fn place(&self, d: f32) -> usize {
+        self.points.iter().take_while(|e| e.1 <= d).count().saturating_sub(1)
     }
 }
 
@@ -911,7 +952,8 @@ fn unrotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|k| v[k] + w * t[k] + ut[k])
 }
 
-struct Capture {
+#[derive(Clone)]
+pub struct Capture {
     shapes: Vec<Shape>,
     /// The volume's net handle (the `CR15NetCaptureVolumeCR` actor in the
     /// level's IdsResponse: Dyson 0xae, as recorded; Combustion 0xa9).
@@ -953,7 +995,11 @@ impl Capture {
                 }
             })
             .collect();
-        Some(Self {
+        Some(Self::new(handle, shapes))
+    }
+
+    fn new(handle: u16, shapes: Vec<Shape>) -> Self {
+        Self {
             shapes,
             handle,
             possession: NEUTRAL,
@@ -967,7 +1013,118 @@ impl Capture {
             points: [0.0; 2],
             sent: None,
             unlocked_once: false,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ball(centre: [f32; 3], radius: f32) -> Self {
+        Self::new(0, vec![Shape::Sphere(centre, radius)])
+    }
+
+    /// Blue 0, orange 1, nobody 2.
+    pub fn holder(&self) -> u16 {
+        self.possession
+    }
+
+    /// How many of each team are on it.
+    pub fn standing(&self) -> [u16; 2] {
+        self.counts
+    }
+
+    pub fn progress(&self) -> [f32; 2] {
+        self.progress
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    /// The team that is taking it.
+    pub fn taker(&self) -> Option<usize> {
+        (self.converting != NOBODY).then_some(usize::from(self.converting))
+    }
+
+    /// Whether that changed anything. As in the game's engine (`CR15NetCaptureVolumeCS::LockVolume`), nobody is on it
+    /// from then on and no team has part of it.
+    pub fn set_locked(&mut self, on: bool) -> bool {
+        let changed = std::mem::replace(&mut self.locked, on) != on;
+        if changed && on {
+            (self.claims, self.counts, self.progress, self.contested) = ([0; 2], [0; 2], [0.0; 2], false);
+        }
+        changed
+    }
+
+    /// `None`: nobody's. Whether that changed anything.
+    pub fn give(&mut self, team: Option<u16>) -> bool {
+        (self.progress, self.converting) = ([0.0; 2], NOBODY);
+        let to = team.unwrap_or(NEUTRAL);
+        std::mem::replace(&mut self.possession, to) != to
+    }
+
+    /// Neutral, nobody on it.
+    pub fn clear(&mut self) {
+        let locked = self.locked;
+        self.reset();
+        self.locked = locked;
+    }
+
+    /// Who is on it now, of these players: team, place in the team, position.
+    pub fn count(&mut self, players: impl Iterator<Item = (usize, u8, [f32; 3])>) {
+        (self.claims, self.counts) = ([0; 2], [0; 2]);
+        for (team, place, at) in players {
+            if self.inside(at) {
+                // Native: bit n is the team's player n (Dyson: blue 1, 2 and
+                // 3, orange 1 alongside), so each game sees itself on it.
+                self.claims[team] |= 1 << (place & 15);
+                self.counts[team] += 1;
+            }
+        }
+        self.contested = self.counts[0] > 0 && self.counts[1] > 0;
+    }
+
+    /// `dt` seconds more on an open point; `takes`: how many a team needs. Whether a team has just taken it.
+    pub fn convert(&mut self, dt: f32, takes: f32) -> bool {
+        if self.locked {
+            return false;
+        }
+        let counts = self.counts;
+        let alone = |t: usize| counts[t] > 0 && counts[1 - t] == 0;
+        if self.converting == NOBODY {
+            if self.possession != 0 && alone(0) {
+                self.converting = 0;
+            } else if self.possession != 1 && alone(1) {
+                self.converting = 1;
+            }
+            return false;
+        }
+        let t = usize::from(self.converting);
+        self.progress[t] += if alone(t) { dt } else { -dt };
+        if self.progress[t] <= 0.0 {
+            self.progress[t] = 0.0;
+            self.converting = NOBODY;
+        } else if self.progress[t] >= takes {
+            self.progress[t] = 0.0;
+            self.possession = t as u16;
+            self.converting = NOBODY;
+            tracing::info!(team = t, "capture point taken");
+            return true;
+        }
+        false
+    }
+
+    /// What players' games must hear of it now. Native sends nothing about a locked point.
+    pub fn news(&mut self, space: u64) -> Option<Out> {
+        if self.locked {
+            return None;
+        }
+        let state = (self.possession, self.converting, self.claims, self.counts);
+        // Native: every frame while a team is taking it (Dyson and Combustion
+        // server recordings: 4800 of 4876 updates one frame after the last).
+        if self.sent == Some(state) && self.converting == NOBODY {
+            return None;
+        }
+        self.sent = Some(state);
+        Some(Out::Reliable(CAPTURE_UPDATE, self.update(space)))
     }
 
     /// A new round: neutral, nobody converting, no points.
@@ -983,14 +1140,14 @@ impl Capture {
         self.unlocked_once = false;
     }
 
-    fn inside(&self, p: [f32; 3]) -> bool {
+    pub fn inside(&self, p: [f32; 3]) -> bool {
         self.shapes.iter().any(|s| s.contains(p))
     }
 
     /// The volume's id: the only one of its kind on the level, so pool index
     /// 0, generation 0 (a fresh level's handles, as the recorded bullet
     /// targets show), kind 1.
-    fn id(space: u64) -> Vec<u8> {
+    pub fn id(space: u64) -> Vec<u8> {
         let mut b = space.to_le_bytes().to_vec();
         b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
         b
@@ -1019,7 +1176,8 @@ struct Payload {
     track: Track,
     handle: u16,
     dist: f32,
-    best_tp: u16,
+    /// The furthest trackpoint so far (its place in `track.points`).
+    best: usize,
     /// The trackpoint it is on now (native sends `PosStateUpdate` on every
     /// change, back as well as forward).
     cur_tp: u16,
@@ -1049,18 +1207,50 @@ struct Payload {
     /// Moved forward since the round began or the last checkpoint (an
     /// EchoCombat PAUSE waits for the next checkpoint then).
     moved: bool,
+    pace: Pace,
+}
+
+/// How a payload gains speed and rolls back (see `PAYLOAD_ACCEL`).
+#[derive(Clone, Copy)]
+struct Pace {
+    accel: f32,
+    /// Seconds.
+    back_after: f32,
+    back_factor: f32,
+    back_per_defender: f32,
+}
+
+impl Pace {
+    const STOCK: Pace = Pace { accel: PAYLOAD_ACCEL, back_after: ROLLBACK_AFTER, back_factor: SLOW_REVERSE, back_per_defender: REVERSE_PER_DEFENDER };
+
+    fn of(t: &echo_server_map::Track) -> Pace {
+        Pace {
+            accel: t.accel_mps2 as f32,
+            back_after: t.back_after_ms as f32 / 1000.0,
+            back_factor: t.back_factor as f32,
+            back_per_defender: t.back_per_defender as f32,
+        }
+    }
 }
 
 impl Payload {
-    fn new(track: Track) -> Self {
+    /// The payload has been at this trackpoint, or past it.
+    fn reached(&self, trackpoint: u16) -> bool {
+        self.track.points.iter().take(self.best + 1).any(|e| e.0 == trackpoint)
+    }
+
+    fn near(&self, at: [f32; 3]) -> bool {
+        dist(at, self.track.pos(self.dist)) <= CLAIM_RADIUS
+    }
+
+    fn new(handle: u16, track: Track) -> Self {
         // Native never announces the starting trackpoint (Fission's first is 0x1c).
         let first = track.points.first().map_or(0, |e| e.0);
         Self {
-            // The payload is the net component right after the track points.
-            handle: 0x1b + track.points.len() as u16,
+            handle,
             track,
             dist: 0.0,
-            best_tp: first,
+            best: 0,
             cur_tp: first,
             next: 0,
             idle: 0.0,
@@ -1076,7 +1266,154 @@ impl Payload {
             door: None,
             cp2_doors: None,
             moved: false,
+            pace: Pace::STOCK,
         }
+    }
+
+    /// The last checkpoint, and how far it can roll back.
+    fn held_at(&self) -> (f32, f32) {
+        let last_cp = self.next.checked_sub(1).map_or(0.0, |i| self.track.checkpoints[i]);
+        // Rolled back onto a checkpoint it sits just before it (native
+        // reports the trackpoint before the checkpoint's).
+        let floor = if last_cp > 0.0 { last_cp - 0.002 } else { 0.0 };
+        // Past a checkpoint's autodrive (Fission's lift down), the end of
+        // the drive is the floor: a rollback never takes it back up.
+        let upto = self.track.checkpoints.get(self.next).copied().unwrap_or(f32::MAX);
+        let stops = self.track.autodrive.iter().copied();
+        (last_cp, stops.filter(|&d| d > last_cp && d < upto && self.furthest >= d - 1e-3).fold(floor, f32::max))
+    }
+
+    /// The inner speed these attackers and defenders give it, at most `max` x `factor` forward; None: stopped at once.
+    fn wanted_speed(&mut self, dt: f32, attackers: u8, defenders: u8, floor: f32, max: f32, factor: f32) -> Option<f32> {
+        if attackers > 0 {
+            self.idle = 0.0;
+            return (defenders == 0).then_some(max * factor);
+        }
+        self.idle += dt;
+        if self.dist <= floor || self.pace.back_factor == 0.0 || (self.idle <= self.pace.back_after && defenders == 0) {
+            return None;
+        }
+        Some(-(REVERSE_BASE + self.pace.back_per_defender * f32::from(defenders)) * max)
+    }
+
+    /// Takes the inner speed towards `wanted`. The speed it really moves at.
+    fn speed_up(&mut self, dt: f32, wanted: Option<f32>) -> f32 {
+        let step = self.pace.accel * dt;
+        self.speed = wanted.map_or(0.0, |to| if self.speed > to { (self.speed - step).max(to) } else { (self.speed + step).min(to) });
+        self.rolling_speed()
+    }
+
+    fn rolling_speed(&self) -> f32 {
+        if self.speed < 0.0 { self.speed * self.pace.back_factor } else { self.speed }
+    }
+
+    fn roll(&mut self, metres: f32, last_cp: f32, floor: f32) {
+        if metres > 0.0 {
+            // (From the floor it is on the checkpoint again at once.)
+            self.dist = (self.dist.max(last_cp).max(floor) + metres).min(self.track.end());
+        } else if metres < 0.0 {
+            self.dist += metres;
+            if self.dist <= floor {
+                self.dist = floor;
+                self.speed = 0.0;
+                if last_cp > 0.0 {
+                    self.state = PAYLOAD_FLOORED;
+                }
+            }
+        }
+    }
+
+    /// The speed's sign (native's own test).
+    fn direction(&self) -> i8 {
+        if self.speed > 0.0 {
+            1
+        } else if self.speed < 0.0 {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Whether it is on the next checkpoint now. Native: a point that stops
+    /// it takes the rest of the way.
+    fn snap_to_checkpoint(&mut self) -> bool {
+        let Some(&checkpoint) = self.track.checkpoints.get(self.next).filter(|&&c| self.dist >= c) else { return false };
+        self.dist = checkpoint;
+        true
+    }
+
+    /// Tells the players which trackpoint it is on, if that is another one. The
+    /// places in `track.points` it reached for the first time.
+    fn report_point(&mut self, out: &mut Vec<Out>) -> std::ops::Range<usize> {
+        let at = self.track.place(self.dist);
+        let tp = self.track.points[at].0;
+        let before = self.best + 1;
+        if tp != self.cur_tp {
+            self.cur_tp = tp;
+            if at > self.best {
+                self.best = at;
+                out.push(Out::Reliable(PAYLOAD_TRACKPOINT, self.point_message()));
+            }
+            out.push(Out::Reliable(PAYLOAD_POS, self.point_message()));
+        }
+        before..self.best + 1
+    }
+
+    fn point_message(&self) -> Vec<u8> {
+        [self.handle.to_le_bytes(), self.cur_tp.to_le_bytes()].concat()
+    }
+
+    /// Back to the start of the track.
+    fn restart(&mut self) -> [Out; 2] {
+        let track = std::mem::replace(&mut self.track, Track { points: Vec::new(), turns: Vec::new(), checkpoints: Vec::new(), autodrive: Vec::new() });
+        *self = Payload { pace: self.pace, sent: Some((0, 0, 0, 0)), ..Payload::new(self.handle, track) };
+        [Out::Reliable(PAYLOAD_POS, self.point_message()), Out::Reliable(PAYLOAD_MISC, misc(self.handle, (0, 0, 0, 0)))]
+    }
+
+    /// Where its centre is, which way that moves for each metre of track, and its rotation. `pspeed`: times the game's
+    /// speed.
+    fn pose(&self, pspeed: f32) -> ([f32; 3], [f32; 3], [f32; 4]) {
+        let round = self.track.rounding(self.dist, pspeed);
+        // Along the track itself (native; down the lift too).
+        let moves = if round > 0.0 {
+            self.track.centre_moves(self.dist, pspeed)
+        } else {
+            let a = self.track.along(self.dist);
+            let l = dist(a, [0.0; 3]).max(1e-6);
+            a.map(|x| x / l)
+        };
+        (self.track.centre(self.dist, round), moves, self.track.turn(self.dist))
+    }
+
+    /// The object set of `space` with the payload where it is (`Combat::payload_physics`), moving along its track at `mps`.
+    fn physics(&self, movers: Movers, level: u64, space: u64, pspeed: f32, mps: f32, now_us: u64) -> Option<Vec<u8>> {
+        let (template, index) = match (movers, level) {
+            (Movers::Stock, LEVEL_FISSION) => (PAYLOAD_PHYS_FISSION, 3),
+            (Movers::Stock, LEVEL_GAUSS) | (Movers::Payload(_), _) => (PAYLOAD_PHYS_GAUSS, 0),
+            _ => return None,
+        };
+        let mut d: Vec<u8> = (0..template.len() / 2).map(|i| u8::from_str_radix(&template[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
+        if let Movers::Payload(entry) = movers {
+            // Its record alone.
+            d.truncate((PHYS_HEAD_BITS + PHYS_RECORD_BITS).div_ceil(64) * 8);
+            for bit in PHYS_HEAD_BITS + PHYS_RECORD_BITS..d.len() * 8 {
+                phys_set(&mut d, bit, 1, 0);
+            }
+            d[16..20].copy_from_slice(&80u32.to_le_bytes());
+            phys_set(&mut d, PHYS_HEAD_BITS + PHYS_ENTRY, 7, entry.into());
+        }
+        d[4..8].copy_from_slice(&space.to_le_bytes()[..4]);
+        d[8..16].copy_from_slice(&now_us.to_le_bytes());
+        let (at, moves, turn) = self.pose(pspeed);
+        let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
+        for (k, x) in at.iter().enumerate() {
+            phys_set(&mut d, r + PHYS_POS + 19 * k, 19, (x * 1000.0 + 250_000.0).round().clamp(0.0, 524_287.0) as u32);
+        }
+        phys_set(&mut d, r + PHYS_ROT, 32, rotation_bits(turn));
+        for k in 0..3 {
+            phys_set(&mut d, r + PHYS_VEL + 12 * k, 12, (moves[k] * mps * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
+        }
+        Some(d)
     }
 }
 
@@ -1101,7 +1438,9 @@ fn track_vars(level: u64) -> Vec<(u16, u64, u64, u64)> {
 }
 
 pub struct Combat {
-    pub level: u64,
+    /// The stock map whose own doors, lifts and pillars this one has. 0: none.
+    level: u64,
+    course: std::sync::Arc<Course>,
     pub phase: Phase,
     pub state: u64,
     pub clock: f32,
@@ -1180,8 +1519,14 @@ pub struct Combat {
     doors_moved: Vec<u16>,
     /// Ability stations used or back so far (see `ABILITY_USED`).
     abilities: Vec<(u64, Val)>,
+    /// Every variable `keep_unset` has seen in this match.
+    told: Vec<u64>,
     /// EchoCombat's private match rules (VeilNet keeps them; see `set_echocombat`).
     ec: EchoRules,
+    /// A map's file has a say (see `follow_file`).
+    of_file: bool,
+    /// See `CAPTURE_ROUNDS_TO_WIN`.
+    rounds_to_win: u8,
     /// RULES page 1 (private capture maps): POINT UNLOCK, CAPTURE TIME,
     /// starting points.
     unlock: u32,
@@ -1211,23 +1556,24 @@ fn f(v: &Value, path: &str, def: f32) -> f32 {
 }
 
 impl Combat {
-    /// `components`: how many net components the level's IdsResponse has
-    /// (the match script is the last, handles from 0x1b).
+    /// On a stock map (see [`Course::stock`]).
+    #[cfg(test)]
     pub fn new(level: u64, components: usize, settings: Value, rules: Value) -> Option<Self> {
-        if !LEVELS.contains(&level) {
-            return None;
-        }
-        let payload = Track::of(level).map(Payload::new);
+        Some(Self::on(std::sync::Arc::new(Course::stock(level, components)?), settings, rules))
+    }
+
+    pub fn on(course: std::sync::Arc<Course>, settings: Value, rules: Value) -> Self {
+        let payload = course.payload.clone().map(|(handle, track)| Payload::new(handle, track));
         let mut c = Self {
-            level,
+            level: course.made_from,
             phase: Phase::Waiting,
             state: ST_PRE_MATCH,
             clock: 0.0,
             countdown: 0.0,
             overtime: 0.0,
-            match_handle: 0x1b + components.saturating_sub(1) as u16,
+            match_handle: course.match_handle,
             payload,
-            capture: Capture::of(level),
+            capture: course.capture.clone(),
             settings,
             rules,
             over_for: 0.0,
@@ -1242,7 +1588,7 @@ impl Combat {
             home_fx: None,
             pillars_raised: Vec::new(),
             stands: Vec::new(),
-            script: Script::of(level),
+            script: course.script.clone(),
             holders: Vec::new(),
             team_slots: Vec::new(),
             subphase: None,
@@ -1265,24 +1611,86 @@ impl Combat {
             loaded: false,
             half: 1,
             to_beat: None,
-            track_vars: track_vars(level),
+            track_vars: course.track_vars.clone(),
             track_set: Vec::new(),
             doors_moved: Vec::new(),
             abilities: Vec::new(),
+            told: Vec::new(),
             ec: EchoRules::default(),
+            of_file: false,
+            rounds_to_win: CAPTURE_ROUNDS_TO_WIN,
             unlock: 0,
             capture_secs: 0,
             start_score: [0; 2],
+            course,
         };
-        c.unlock = f(&c.settings, "/capture_point/capture_point_lock_time", 45.0).round().clamp(0.0, MAX_UNLOCK as f32) as u32;
-        c.capture_secs = f(&c.settings, "/capture_point/time_to_capture", 4.0).round().clamp(0.0, MAX_CAPTURE as f32) as u32;
+        c.show_own_times();
         c.clock = c.round_secs();
         c.countdown = f(&c.rules, "/round_rules/pre_match_wait_time", 30.0);
-        Some(c)
+        c
+    }
+
+    /// This match runs by a map's file: what that says of its objective counts, and its times where the RULES screen can't
+    /// show them. A value the file leaves at the format's usual one is the settings' to say.
+    pub fn follow_file(&mut self, map: &echo_server_map::ServerMap) {
+        self.of_file = true;
+        let mut set = |path: &str, value: f64, usual: f64| {
+            if value != usual && let Some(own) = self.settings.pointer_mut(path) {
+                *own = value.into();
+            }
+        };
+        if let Some(c) = &map.places.capture {
+            set("/capture_point/capture_point_lock_time", f64::from(c.lock_ms) / 1000.0, 45.0);
+            set("/capture_point/time_to_capture", f64::from(c.convert_ms) / 1000.0, 4.0);
+            set("/capture_point/points_to_win", c.points_to_win.into(), 75.0);
+            set("/capture_point/unclaimed_accrual_multiplier", c.points_per_second_empty, 0.5);
+            self.rounds_to_win = c.rounds_to_win as u8;
+        }
+        if let Some(t) = &map.places.track {
+            set("/payload/payload_speed_max_mps", t.speed_mps, 1.25);
+            for (i, (own, usual)) in t.attacker_factor.iter().zip([1.0, 1.2, 1.3, 1.35]).enumerate() {
+                set(&format!("/payload/payload_speed_multi_attacker_{}", i + 1), *own, usual);
+            }
+            for checkpoint in ["/round_timers/checkpoint_1", "/round_timers/checkpoint_2"] {
+                set(checkpoint, f64::from(t.checkpoint_adds_ms) / 1000.0, 120.0);
+            }
+            if let Some(p) = &mut self.payload {
+                p.pace = Pace::of(t);
+            }
+        }
+        self.show_own_times();
+    }
+
+    /// The RULES screen begins with the map's times, in whole seconds.
+    fn show_own_times(&mut self) {
+        self.unlock = self.own_lock_time().round().clamp(0.0, self.most_unlock() as f32) as u32;
+        self.capture_secs = self.own_capture_time().round().clamp(0.0, MAX_CAPTURE as f32) as u32;
+    }
+
+    /// Whether the map has the object this message is for.
+    pub fn sends(&self, out: &Out) -> bool {
+        !matches!(out, Out::Event(_, _, handle, _) if !self.course.has(*handle))
+    }
+
+    /// The payload's number in touch messages.
+    pub fn touch_entry(&self) -> u8 {
+        self.course.touch_entry
     }
 
     fn round_secs(&self) -> f32 {
         f(&self.settings, "/round_timers/start", 180.0)
+    }
+
+    /// Adds the variables that `vars` held earlier in this match and no longer does (the winner's, after a private
+    /// restart), at what they begin with: games keep the last value they were told.
+    pub fn keep_unset(&mut self, now: &mut Vec<(u64, u64)>, start: impl Fn(u64) -> u64) {
+        let unset: Vec<u64> = self.told.iter().copied().filter(|h| now.iter().all(|(n, _)| n != h)).collect();
+        for (h, _) in now.iter() {
+            if !self.told.contains(h) {
+                self.told.push(*h);
+            }
+        }
+        now.extend(unset.into_iter().map(|h| (h, start(h))));
     }
 
     /// Replicated vars this mode owns.
@@ -1398,7 +1806,7 @@ impl Combat {
             LEVEL_GAUSS => {
                 v.push((VAR_CLAIM_STATE_GAUSS, Val::Raw(claim)));
                 let shut = |open: bool| Val::F32(if open { 0.0 } else { 1.0 });
-                let one = p.door.is_some_and(|d| d <= GAUSS_DOOR_SECS - GAUSS_DOOR_OPEN_AFTER) && p.best_tp < GAUSS_TRACK_DOORS[1].0;
+                let one = p.door.is_some_and(|d| d <= GAUSS_DOOR_SECS - GAUSS_DOOR_OPEN_AFTER) && !p.reached(GAUSS_TRACK_DOORS[1].0);
                 let two = p.next >= 2 && p.cp2_doors.is_none();
                 v.extend(GAUSS_CP1_DOOR_VARS.map(|k| (k, shut(one))));
                 v.extend(GAUSS_CP2_DOOR_VARS.map(|k| (k, shut(two))));
@@ -1446,7 +1854,7 @@ impl Combat {
             v.extend(gauss_doors(if i == 0 { &GAUSS_CP1_DOORS } else { &GAUSS_CP2_DOORS }));
         }
         for (tp, doors) in GAUSS_TRACK_DOORS {
-            if p.best_tp >= tp {
+            if p.reached(tp) {
                 v.extend(gauss_doors(&doors));
             }
         }
@@ -1469,15 +1877,44 @@ impl Combat {
     /// The capture point's lock (seconds from the round's begin) and its
     /// time to capture: a private match's RULES, else the map's.
     fn lock_time(&self) -> f32 {
-        if self.private { self.unlock as f32 } else { f(&self.settings, "/capture_point/capture_point_lock_time", 45.0) }
+        let own = self.own_lock_time();
+        if self.private && !self.untouched(self.unlock, own, self.most_unlock()) { self.unlock as f32 } else { own }
     }
 
     fn capture_time(&self) -> f32 {
-        if self.private {
+        let own = self.own_capture_time();
+        if self.private && !self.untouched(self.capture_secs, own, MAX_CAPTURE) {
             // CAPTURE TIME 0: taken at once.
             (self.capture_secs as f32).max(0.001)
         } else {
-            f(&self.settings, "/capture_point/time_to_capture", 4.0).max(0.1)
+            own.max(0.1)
+        }
+    }
+
+    fn own_lock_time(&self) -> f32 {
+        f(&self.settings, "/capture_point/capture_point_lock_time", 45.0)
+    }
+
+    fn own_capture_time(&self) -> f32 {
+        f(&self.settings, "/capture_point/time_to_capture", 4.0)
+    }
+
+    /// Whether the RULES screen still `shows` what it does for a map's `own` time, which may be finer or longer than that.
+    fn untouched(&self, shows: u32, own: f32, most: u32) -> bool {
+        self.of_file && shows == own.round().clamp(0.0, most as f32) as u32
+    }
+
+    /// The longest lock the screen goes up to.
+    fn most_unlock(&self) -> u32 {
+        if self.of_file { MAX_UNLOCK.max(self.own_lock_time().round() as u32) } else { MAX_UNLOCK }
+    }
+
+    /// One short of what wins.
+    fn most_start_score(&self) -> u32 {
+        if self.of_file {
+            (f(&self.settings, "/capture_point/points_to_win", 75.0).ceil() as u32).saturating_sub(1)
+        } else {
+            MAX_START_SCORE
         }
     }
 
@@ -1502,9 +1939,10 @@ impl Combat {
             }
         };
         let mut v = (self.start_score, self.unlock, self.capture_secs);
-        let press = step(&mut v.0[0], PRESS_BLUE, MAX_START_SCORE)
-            || step(&mut v.0[1], PRESS_RED, MAX_START_SCORE)
-            || step(&mut v.1, PRESS_MINUTES, MAX_UNLOCK)
+        let most_start = self.most_start_score();
+        let press = step(&mut v.0[0], PRESS_BLUE, most_start)
+            || step(&mut v.0[1], PRESS_RED, most_start)
+            || step(&mut v.1, PRESS_MINUTES, self.most_unlock())
             || step(&mut v.2, PRESS_SECONDS, MAX_CAPTURE);
         if !press {
             return None;
@@ -1560,7 +1998,7 @@ impl Combat {
                 c.converting = NOBODY;
                 c.progress = [0.0; 2];
                 c.sent = None;
-                out.push(Out::Reliable(CAPTURE_RESET, Capture::id(self.level)));
+                out.push(Out::Reliable(CAPTURE_RESET, Capture::id(self.course.space)));
             }
         } else if was && !now {
             tracing::info!(phase = ?self.phase, "EchoCombat PAUSE over: the match goes on");
@@ -1686,11 +2124,10 @@ impl Combat {
         self.reset_to_waiting(reset_payload)
     }
 
-    /// The level vars a trackpoint's first reach sets (all those passed, in
-    /// order).
-    fn reach_track_vars(&mut self, from: u16, to: u16) {
+    /// The level vars that the first reach of the trackpoints `passed` sets.
+    fn reach_track_vars(&mut self, passed: &[u16]) {
         for &(tp, var, value, _) in &self.track_vars {
-            if tp > from && tp <= to {
+            if passed.contains(&tp) {
                 upsert(&mut self.track_set, var, Val::Raw(value));
             }
         }
@@ -1708,12 +2145,7 @@ impl Combat {
             upsert(&mut self.track_set, var, v);
         }
         let Some(p) = self.payload.as_mut() else { return Vec::new() };
-        let track = std::mem::replace(&mut p.track, Track { points: Vec::new(), turns: Vec::new(), checkpoints: Vec::new(), autodrive: Vec::new() });
-        *p = Payload::new(track);
-        let mut b = p.handle.to_le_bytes().to_vec();
-        b.extend_from_slice(&p.cur_tp.to_le_bytes());
-        p.sent = Some((0, 0, 0, 0));
-        let mut out = vec![Out::Reliable(PAYLOAD_POS, b), Out::Reliable(PAYLOAD_MISC, misc(p.handle, (0, 0, 0, 0)))];
+        let mut out = p.restart().to_vec();
         out.extend(std::mem::take(&mut self.doors_moved).into_iter().map(|h| Out::Event(FISSION_TOGGLE, OBJECT_MODULE, h, FILTER_ALL_ALT)));
         out
     }
@@ -1769,15 +2201,13 @@ impl Combat {
     /// level's scripts do with it natively.
     pub fn client_event(&mut self, sym: u64, module: u64, handle: u16) {
         if matches!(sym, ABILITY_USED | ABILITY_READY) {
-            if let Some(var) = ability_station_var(self.level, handle) {
+            if let Some(&(_, var)) = self.course.abilities.iter().find(|(h, _)| *h == handle) {
                 upsert(&mut self.abilities, var, Val::Lo8(u8::from(sym == ABILITY_READY)));
             }
             return;
         }
         self.script.event(sym, module, handle);
-        if let Some((first, table)) = station_vars(self.level)
-            && let Some(&(a, b)) = handle.checked_sub(first).and_then(|i| table.get(usize::from(i)))
-        {
+        if let Some((a, b)) = self.course.stand(handle) {
             match sym {
                 STAND_A_TAKEN => self.set_stand(a, 0.0),
                 STAND_A_BACK => self.set_stand(a, 1.0),
@@ -1790,7 +2220,7 @@ impl Combat {
 
     /// Gear stand `index`'s SetBits bit cleared: its gun is on it again.
     pub fn station_freed(&mut self, index: u32) {
-        if let Some(&(a, b)) = station_vars(self.level).and_then(|(_, t)| t.get(index as usize)) {
+        if let Some(&(_, a, b)) = self.course.stands.get(index as usize) {
             self.set_stand(a, 1.0);
             self.set_stand(b, 1.0);
         }
@@ -1807,12 +2237,16 @@ impl Combat {
     /// native's show event on each of the level's gear handles, now and on
     /// the next step.
     pub fn gear_active(&mut self) -> Vec<Out> {
-        self.gear_show_again = true;
+        let answered = std::mem::replace(&mut self.gear_show_again, true);
+        // A file may name many objects: once a frame is enough for those.
+        if answered && self.course.of_file {
+            return Vec::new();
+        }
         self.gear_show()
     }
 
     fn gear_show(&self) -> Vec<Out> {
-        gear_handles(self.level).iter().map(|&h| Out::Event(EV_GEAR_SHOW, OBJECT_MODULE, h, FILTER_ALL_ALT)).collect()
+        self.course.gear.iter().map(|&h| Out::Event(EV_GEAR_SHOW, OBJECT_MODULE, h, FILTER_ALL_ALT)).collect()
     }
 
     /// The barriers that are down now (their handles).
@@ -1851,7 +2285,7 @@ impl Combat {
         if let Some(c) = &self.capture {
             return c.inside(pos);
         }
-        self.payload.as_ref().is_some_and(|p| dist(pos, p.track.pos(p.dist)) <= CLAIM_RADIUS)
+        self.payload.as_ref().is_some_and(|p| p.near(pos))
     }
 
     /// A capture point map (else a payload map).
@@ -1863,6 +2297,10 @@ impl Combat {
             "clock_s": self.clock.max(0.0).round(),
             "phase": format!("{:?}", self.phase),
         })
+    }
+
+    pub fn is_payload(&self) -> bool {
+        self.payload.is_some()
     }
 
     pub fn is_capture(&self) -> bool {
@@ -1881,7 +2319,7 @@ impl Combat {
 
     /// An event on the level's game state actor (none on an unknown level).
     fn announce(&self, module: u64, syms: &[u64]) -> Vec<Out> {
-        game_state_handle(self.level).map_or_else(Vec::new, |h| syms.iter().map(|&s| Out::Event(s, module, h, FILTER_ALL)).collect())
+        self.course.game_state.map_or_else(Vec::new, |h| syms.iter().map(|&s| Out::Event(s, module, h, FILTER_ALL)).collect())
     }
 
     /// Go through `states` one step each, ending on the last.
@@ -2003,7 +2441,7 @@ impl Combat {
                         c.reset();
                         c.points = start;
                     }
-                    out.push(Out::Reliable(CAPTURE_RESET, Capture::id(self.level)));
+                    out.push(Out::Reliable(CAPTURE_RESET, Capture::id(self.course.space)));
                 }
                 if self.countdown <= 0.0 && self.capture.is_some() {
                     // Native Dyson: no round start count, the team room opens
@@ -2059,6 +2497,49 @@ impl Combat {
         self.team_room = false;
         self.round_over = false;
         vec![self.event(EV_ROUND_BEGIN)]
+    }
+
+    /// One of [`REQUESTS`], from a map's script. What the game's own combat
+    /// rules (script `6fa8cc9cd721a563`) do for each was read in their graph.
+    pub fn request(&mut self, name: u64) -> Vec<Out> {
+        let playing = self.phase == Phase::Playing;
+        let mut out = match name {
+            ROUND_WIN_BLUE | ROUND_WIN_ORANGE if playing => {
+                let w = if name == ROUND_WIN_BLUE { Winner::Blue } else { Winner::Orange };
+                self.rounds_won[usize::from(w == Winner::Orange)] += 1;
+                self.end_round(w)
+            }
+            GAME_WIN_BLUE if playing => self.finish(Winner::Blue),
+            GAME_WIN_ORANGE if playing => self.finish(Winner::Orange),
+            FORCE_START_END if self.phase == Phase::Over => Vec::new(),
+            // Without a round won, no more of them follow.
+            FORCE_START_END if self.rounds_won == [0; 2] => self.finish(Winner::Draw),
+            FORCE_START_END => {
+                self.phase = Phase::RoundOver;
+                self.over_for = 0.0;
+                self.end_step = 0;
+                [vec![Out::Lock], self.win_events(Winner::Draw)].concat()
+            }
+            FORCE_START_ROUND => {
+                self.clock = self.round_secs();
+                self.overtime = 0.0;
+                self.in_overtime = false;
+                if let Some(c) = self.capture.as_mut() {
+                    c.reset();
+                }
+                self.phase = Phase::TeamRoom;
+                self.to_states(&ST_TEAM_ROOM);
+                self.subphase = Some(SUB_TEAM_ROOM);
+                self.countdown = f(&self.rules, "/round_rules/team_room_wait_time", 15.0);
+                vec![Out::Unlock, self.event(EV_TEAM_ROOM)]
+            }
+            MIDGAME_RESTART if self.private && self.restarting.is_none() && matches!(self.phase, Phase::TeamRoom | Phase::RoundStart | Phase::Playing) => self.restart(),
+            MATCH_RESTART => self.rematch(),
+            _ => self.rules_press(name).unwrap_or_default(),
+        };
+        // The script's own step has sent this one already.
+        out.retain(|o| !matches!(o, Out::Event(sym, ..) if *sym == name));
+        out
     }
 
     /// A capture map's round is won but not the match (native Dyson, from the
@@ -2181,7 +2662,7 @@ impl Combat {
         let added = [f(&self.settings, "/round_timers/checkpoint_1", 120.0), f(&self.settings, "/round_timers/checkpoint_2", 120.0)];
         let mut finished = false;
         let mut reached: Option<usize> = None;
-        let mut first_reach: Option<(u16, u16)> = None;
+        let mut passed: Vec<u16> = Vec::new();
         let mut door_open = false;
         let pspeed = self.payload_speed();
         if let Some(p) = self.payload.as_mut() {
@@ -2190,14 +2671,7 @@ impl Combat {
             let (att, def) = (near(1), near(0));
             claimed = att > 0;
             contested = att > 0 && def > 0;
-            let last_cp = p.next.checked_sub(1).map_or(0.0, |i| p.track.checkpoints[i]);
-            // Rolled back onto a checkpoint it sits just before it (native
-            // reports the trackpoint before the checkpoint's).
-            let floor = if last_cp > 0.0 { last_cp - 0.002 } else { 0.0 };
-            // Past a checkpoint's autodrive (Fission's lift down), the end of
-            // the drive is the floor: a rollback never takes it back up.
-            let upto = p.track.checkpoints.get(p.next).copied().unwrap_or(f32::MAX);
-            let floor = p.track.autodrive.iter().copied().filter(|&d| d > last_cp && d < upto && p.furthest >= d - 1e-3).fold(floor, f32::max);
+            let (last_cp, floor) = p.held_at();
             let was = p.sent.map_or(0, |s| s.3);
             let max = speed_max;
             // The inner speed's target; None: stopped at once.
@@ -2218,7 +2692,7 @@ impl Combat {
                     p.autodrive_to = None;
                     p.hold = 0.0;
                     p.state = 0;
-                    out.push(Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(p.handle, false)));
+                    out.push(Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(p.handle, false, AUTODRIVE_MPS)));
                 }
                 None
             } else if p.hold > 0.0 {
@@ -2228,59 +2702,21 @@ impl Combat {
                     p.state = 0;
                 }
                 None
-            } else if att > 0 && def > 0 {
-                p.idle = 0.0;
-                None
-            } else if att > 0 {
-                p.idle = 0.0;
-                Some(max * multi(att.min(4)))
             } else {
-                p.idle += dt;
-                if p.dist <= floor || (p.idle <= ROLLBACK_AFTER && def == 0) {
-                    None
-                } else {
-                    Some(-(REVERSE_BASE + REVERSE_PER_DEFENDER * f32::from(def)) * max)
-                }
+                p.wanted_speed(dt, att, def, floor, max, multi(att.min(4)))
             };
             if target.is_none() && p.speed != 0.0 {
                 // For "it stutters": the log shows each stop and why.
                 tracing::info!(dist = p.dist, speed = p.speed, attackers = att, defenders = def, "payload stopped");
             }
-            match target {
-                None => p.speed = 0.0,
-                Some(t) if p.speed > t => p.speed = (p.speed - PAYLOAD_ACCEL * dt).max(t),
-                Some(t) => p.speed = (p.speed + PAYLOAD_ACCEL * dt).min(t),
-            }
-            let moving = if p.speed < 0.0 { p.speed * SLOW_REVERSE } else { p.speed };
             // EchoCombat PAYLOAD SPEED (private): what the payload is moved by
             // (its inner speed, claims and acceleration stay the game's).
-            let moving = moving * f32::from(pspeed) / 4.0;
+            let moving = p.speed_up(dt, target) * f32::from(pspeed) / 4.0;
             if moving > 0.05 && !auto {
                 p.moved = true;
             }
-            if moving > 0.0 {
-                // (From the floor it is on the checkpoint again at once.)
-                p.dist = (p.dist.max(last_cp).max(floor) + moving * dt).min(p.track.end());
-            } else if moving < 0.0 {
-                p.dist += moving * dt;
-                if p.dist <= floor {
-                    p.dist = floor;
-                    p.speed = 0.0;
-                    if last_cp > 0.0 {
-                        p.state = PAYLOAD_FLOORED;
-                    }
-                }
-            }
-            // The direction is the speed's sign (native's own test).
-            let dir: i8 = if auto {
-                1
-            } else if p.speed > 0.0 {
-                1
-            } else if p.speed < 0.0 {
-                -1
-            } else {
-                0
-            };
+            p.roll(moving * dt, last_cp, floor);
+            let dir = if auto { 1 } else { p.direction() };
             // Native Gauss: the floored state went when a push back ended.
             if p.state == PAYLOAD_FLOORED && was == -1 && dir == 0 && p.dist > floor + 0.01 {
                 p.state = 0;
@@ -2314,6 +2750,7 @@ impl Combat {
             // [direction i8][0]` (1 attacker + 1 defender: `0101`, stopped).
             let state = (p.state, att, def, dir);
             if p.sent != Some(state) {
+                // Any of the attackers who hold it.
                 let origin = players.iter().find(|(t, alive, _, slot)| *t == 1 && *alive && holders.contains(slot)).map_or(u32::MAX, |pl| u32::from(pl.3));
                 // Native: the state, then its events.
                 out.push(Out::Reliable(PAYLOAD_MISC, misc(p.handle, state)));
@@ -2325,9 +2762,7 @@ impl Combat {
                 tracing::info!(dist = p.dist, "payload nearly home: entrants locked");
                 out.push(Out::Lock);
             }
-            if p.next < p.track.checkpoints.len() && p.dist >= p.track.checkpoints[p.next] {
-                // Native: a point that stops it takes the rest of the way.
-                p.dist = p.track.checkpoints[p.next];
+            if p.snap_to_checkpoint() {
                 if p.next + 1 == p.track.checkpoints.len() {
                     finished = true;
                 } else {
@@ -2341,7 +2776,7 @@ impl Combat {
                     if let Some(&to) = p.track.autodrive.iter().find(|&&d| d > cp && d < upto) {
                         p.autodrive_to = Some(to);
                         p.auto_for = 0.0;
-                        out.push(Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(p.handle, true)));
+                        out.push(Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(p.handle, true, AUTODRIVE_MPS)));
                     } else {
                         p.state = PAYLOAD_CELEBRATING;
                     }
@@ -2353,29 +2788,19 @@ impl Combat {
             // After the snap: the end's last stretch (Fission 94 -> 95) is
             // 0.11 m, and snapped home from short of it, 95 never counted (no
             // end vars, no explosion).
-            let tp = p.track.trackpoint(p.dist);
-            if tp != p.cur_tp {
-                p.cur_tp = tp;
-                let mut b = p.handle.to_le_bytes().to_vec();
-                b.extend_from_slice(&tp.to_le_bytes());
-                if tp > p.best_tp {
-                    first_reach = Some((p.best_tp, tp));
-                    p.best_tp = tp;
-                    out.push(Out::Reliable(PAYLOAD_TRACKPOINT, b.clone()));
-                }
-                out.push(Out::Reliable(PAYLOAD_POS, b));
-            }
+            let first_reached = p.report_point(&mut out);
+            passed = p.track.points[first_reached].iter().map(|e| e.0).collect();
         }
-        if let Some((from, to)) = first_reach {
-            self.reach_track_vars(from, to);
+        if !passed.is_empty() {
+            self.reach_track_vars(&passed);
             if self.level == LEVEL_FISSION
                 && let Some(p) = self.payload.as_ref()
             {
-                out.extend(fission_track_events(from, to, p.handle));
+                out.extend(fission_track_events(&passed, p.handle));
             }
             if self.level == LEVEL_GAUSS {
                 for (tp, doors) in GAUSS_TRACK_DOORS {
-                    if from < tp && tp <= to {
+                    if passed.contains(&tp) {
                         out.extend(gauss_doors(&doors));
                     }
                 }
@@ -2437,7 +2862,7 @@ impl Combat {
             if let Some(w) = w {
                 let t = usize::from(w == Winner::Orange);
                 self.rounds_won[t] += 1;
-                if self.rounds_won[t] < CAPTURE_ROUNDS_TO_WIN {
+                if self.rounds_won[t] < self.rounds_to_win {
                     out.extend(self.end_round(w));
                     return out;
                 }
@@ -2486,25 +2911,13 @@ impl Combat {
         let point_rate = if self.private { f32::from(self.ec.rate.max(1)) / 4.0 } else { 1.0 };
         let unclaimed = f(&self.settings, "/capture_point/unclaimed_accrual_multiplier", 0.5);
         let needs_claim = self.settings.pointer("/capture_point/point_accrual_requires_claim").and_then(Value::as_bool).unwrap_or(false);
-        let space = self.level;
-        let deciding = self.rounds_won.map(|r| r + 1 >= CAPTURE_ROUNDS_TO_WIN);
+        let space = self.course.space;
+        let deciding = self.rounds_won.map(|r| r + 1 >= self.rounds_to_win);
         let team_slots = &self.team_slots;
         let Some(c) = self.capture.as_mut() else { return (Vec::new(), None) };
-        let (mut claims, mut counts) = ([0u16; 2], [0u16; 2]);
-        for &(team, alive, pos, slot) in players {
-            let t = usize::from(team.min(1));
-            if alive && pos.is_some_and(|p| c.inside(p)) {
-                // Native: bit n is the team's player n (Dyson: blue 1, 2 and
-                // 3, orange 1 alongside), so each game sees itself on it.
-                let bit = team_slots.iter().find(|(s, _)| *s == slot).map_or(slot, |(_, t)| *t);
-                claims[t] |= 1 << (bit & 15);
-                counts[t] += 1;
-            }
-        }
-        c.claims = claims;
-        c.counts = counts;
-        c.contested = counts[0] > 0 && counts[1] > 0;
-        let alone = |t: usize| counts[t] > 0 && counts[1 - t] == 0;
+        let place = |slot| team_slots.iter().find(|(s, _)| *s == slot).map_or(slot, |(_, t)| *t);
+        c.count(players.iter().filter(|p| p.1).filter_map(|&(team, _, at, slot)| Some((usize::from(team.min(1)), place(slot), at?))));
+        let counts = c.counts;
         if c.locked {
             c.lock_left -= dt;
             if c.lock_left <= 0.0 {
@@ -2515,25 +2928,7 @@ impl Combat {
         }
         // Native's first update after the lock already has the converter.
         if !c.locked {
-            if c.converting == NOBODY {
-                if c.possession != 0 && alone(0) {
-                    c.converting = 0;
-                } else if c.possession != 1 && alone(1) {
-                    c.converting = 1;
-                }
-            } else {
-                let t = usize::from(c.converting);
-                c.progress[t] += if alone(t) { dt } else { -dt };
-                if c.progress[t] <= 0.0 {
-                    c.progress[t] = 0.0;
-                    c.converting = NOBODY;
-                } else if c.progress[t] >= to_capture {
-                    c.progress[t] = 0.0;
-                    c.possession = t as u16;
-                    c.converting = NOBODY;
-                    tracing::info!(team = t, "capture point taken");
-                }
-            }
+            c.convert(dt, to_capture);
             // Native Dyson (both rounds, to the frame): the holder earns
             // nothing while the other team is on the point at all.
             if c.possession < NEUTRAL && counts[1 - usize::from(c.possession)] == 0 {
@@ -2562,13 +2957,7 @@ impl Combat {
         if c.contested {
             out.push(Out::Event(EV_CAPTURE_CONTESTED, OBJECT_MODULE, c.handle, FILTER_ALL));
         }
-        let state = (c.possession, c.converting, c.claims, c.counts);
-        // Native: every frame while a team is taking it (Dyson and Combustion
-        // server recordings: 4800 of 4876 updates one frame after the last).
-        if c.sent != Some(state) || c.converting != NOBODY {
-            c.sent = Some(state);
-            out.push(Out::Reliable(CAPTURE_UPDATE, c.update(space)));
-        }
+        out.extend(c.news(space));
         let won = if c.points[0] >= to_win {
             Some(Winner::Blue)
         } else if c.points[1] >= to_win {
@@ -2580,7 +2969,7 @@ impl Combat {
     }
 
     fn finish(&mut self, w: Winner) -> Vec<Out> {
-        tracing::info!(level = %format!("{:016x}", self.level), winner = ?w, "combat match over");
+        tracing::info!(level = %format!("{:016x}", self.course.space), winner = ?w, "combat match over");
         self.phase = Phase::Over;
         self.winner = Some(w);
         self.over_for = 0.0;
@@ -2676,38 +3065,24 @@ impl Combat {
     /// states stamped off it (with only its low 32 bits, once the server's
     /// clock passed 2^32 us the payload stayed put on every client).
     pub fn payload_physics(&self, now_us: u64) -> Option<Vec<u8>> {
-        if matches!(self.level, LEVEL_DYSON | LEVEL_COMBUSTION) {
+        let area = self.course.space.to_le_bytes();
+        if self.course.movers == Movers::Stock && matches!(self.level, LEVEL_DYSON | LEVEL_COMBUSTION) {
             // No payload, but the same object set: three records off the map
             // that never change (native Dyson and Combustion: every frame
             // pair, byte for byte but the area id and the time).
             let mut d: Vec<u8> = (0..CAPTURE_PHYS.len() / 2).map(|i| u8::from_str_radix(&CAPTURE_PHYS[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
-            d[4..8].copy_from_slice(&self.level.to_le_bytes()[..4]);
+            d[4..8].copy_from_slice(&area[..4]);
             d[8..16].copy_from_slice(&now_us.to_le_bytes());
             return Some(d);
         }
         let p = self.payload.as_ref()?;
-        let (template, index) = match self.level {
-            LEVEL_GAUSS => (PAYLOAD_PHYS_GAUSS, 0),
-            LEVEL_FISSION => (PAYLOAD_PHYS_FISSION, 3),
-            _ => return None,
-        };
-        let mut d: Vec<u8> = (0..template.len() / 2).map(|i| u8::from_str_radix(&template[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
-        d[8..16].copy_from_slice(&now_us.to_le_bytes());
         let pspeed = f32::from(self.payload_speed()) / 4.0;
-        let round = p.track.rounding(p.dist, pspeed);
-        let q = p.track.turn(p.dist);
-        let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
-        let pos = p.track.centre(p.dist, round);
-        for (k, x) in pos.iter().enumerate() {
-            phys_set(&mut d, r + PHYS_POS + 19 * k, 19, (x * 1000.0 + 250_000.0).round().clamp(0.0, 524_287.0) as u32);
-        }
-        phys_set(&mut d, r + PHYS_ROT, 32, rotation_bits(q));
         // Its speed along the track (rolling back: x SLOW_REVERSE), 0 held.
         // Nothing moves it outside play (over, paused, starting again): the
         // last speed, still sent then, had the clients run it on and every
         // update pull it back. Driving itself, it moves at the drive's speed.
         let running = self.phase == Phase::Playing && !self.paused() && self.restarting.is_none();
-        let v = if !running {
+        let mps = if !running {
             0.0
         } else if p.autodrive_to.is_some() {
             AUTODRIVE_MPS
@@ -2717,20 +3092,9 @@ impl Combat {
             // What it really moves by: with the game's own speed sent for a
             // x2 payload, the clients ran it on too slowly and every update
             // pulled it forward.
-            (if p.speed < 0.0 { p.speed * SLOW_REVERSE } else { p.speed }) * pspeed
+            p.rolling_speed() * pspeed
         };
-        // Along the track itself (native; down the lift too).
-        let m = if round > 0.0 {
-            p.track.centre_moves(p.dist, pspeed)
-        } else {
-            let a = p.track.along(p.dist);
-            let l = dist(a, [0.0; 3]).max(1e-6);
-            a.map(|x| x / l)
-        };
-        for k in 0..3 {
-            phys_set(&mut d, r + PHYS_VEL + 12 * k, 12, (m[k] * v * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
-        }
-        Some(d)
+        p.physics(self.course.movers, self.level, self.course.space, pspeed, mps, now_us)
     }
 }
 
@@ -2748,6 +3112,7 @@ const PAYLOAD_PHYS_GAUSS: &str = "ffffffff193a620cce0cd1040000000040010000000000
 const PAYLOAD_PHYS_FISSION: &str = "ffffffffd483a3dff8b1d20400000000400100000000000000490300000800000070c19d98fdf4a0d77fff01006000066090204182841e24f420a1071035000080000000806f3e8a29af127afdf71f00000660000609122448e841420f127a00590300000800000008c9aa9df716a1d77fff01006000066090204182841e24f420a1071036000080000000802e7489048f1d78fd07e0ff00066000060912a406745dfa4e1e780000";
 const PHYS_HEAD_BITS: usize = 192;
 const PHYS_RECORD_BITS: usize = 284;
+const PHYS_ENTRY: usize = 11;
 const PHYS_POS: usize = 75;
 const PHYS_ROT: usize = 132;
 const PHYS_VEL: usize = 164;
@@ -2789,10 +3154,10 @@ fn misc(handle: u16, (state, att, def, dir): (u16, u8, u8, i8)) -> Vec<u8> {
 }
 
 /// `UpdatedAutodrive`: `[handle][on u16][speed f32]` (native: 0.15 both ways).
-fn autodrive(handle: u16, on: bool) -> Vec<u8> {
+fn autodrive(handle: u16, on: bool, mps: f32) -> Vec<u8> {
     let mut b = handle.to_le_bytes().to_vec();
     b.extend_from_slice(&u16::from(on).to_le_bytes());
-    b.extend_from_slice(&AUTODRIVE_MPS.to_le_bytes());
+    b.extend_from_slice(&mps.to_le_bytes());
     b
 }
 
@@ -2875,14 +3240,14 @@ mod tests {
             let me = on_payload(&mut c, 1);
             v.extend(c.step(0.1, &[me]));
         }
-        assert!(v.contains(&Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(0x60, true))), "{v:?}");
+        assert!(v.contains(&Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(0x60, true, AUTODRIVE_MPS))), "{v:?}");
         let clock = c.clock;
         let nobody = [(1u8, true, Some([500.0, 0.0, 0.0]), 0)];
         let v = run(&mut c, 6.0, &nobody);
         assert!((c.clock - clock).abs() < 0.01, "held");
         assert!(v.iter().any(|o| matches!(o, Out::Reliable(PAYLOAD_MISC, b) if b[2] == 2 && b[6] == 1)), "{v:?}");
         let v = run(&mut c, 14.0, &nobody);
-        assert!(v.contains(&Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(0x60, false))), "{v:?}");
+        assert!(v.contains(&Out::Reliable(PAYLOAD_AUTODRIVE, autodrive(0x60, false, AUTODRIVE_MPS))), "{v:?}");
         assert!((c.payload_dist().expect("d") - 59.305).abs() < 0.01);
         run(&mut c, 1.0, &nobody);
         assert!(c.clock < clock - 0.5, "the clock runs again");
@@ -3650,7 +4015,7 @@ mod tests {
 
     #[test]
     fn a_hand_on_the_payload_is_the_claim() {
-        let t = |tail: [u8; 3]| payload_touch(&[0x19, 0x3a, 0x62, 0x0c, 2, 0, 1, 0, tail[0], tail[1], tail[2], 0, 0, 0, 0, 0]);
+        let t = |tail: [u8; 3]| payload_touch(&[0x19, 0x3a, 0x62, 0x0c, 2, 0, 1, 0, tail[0], tail[1], tail[2], 0, 0, 0, 0, 0], PAYLOAD_TOUCH);
         assert_eq!(t([0x99, 0xb8, 0xd3]), Some((2, true)));
         assert_eq!(t([0x9c, 0xb8, 0xdd]), Some((2, false)));
         assert_eq!(t([0x9d, 0xa4, 0xdd]), Some((2, true)));
@@ -3682,7 +4047,7 @@ mod tests {
             p.dist = cp + 0.01;
             p.next = 1;
             p.cur_tp = 83;
-            p.best_tp = 83;
+            p.best = 83 - 27;
             p.idle = ROLLBACK_AFTER;
         }
         let away = [(1u8, true, Some([500.0, 0.0, 0.0]), 0)];
@@ -4006,7 +4371,7 @@ mod tests {
             assert_eq!(var(&c, k), Some(Val::F32(0.0)), "checkpoint 2's doors open");
         }
         // Checkpoint 1's shut again behind the payload (native, 157).
-        c.payload.as_mut().expect("p").best_tp = 157;
+        c.payload.as_mut().expect("p").best = 157 - 27;
         for k in GAUSS_CP1_DOOR_VARS {
             assert_eq!(var(&c, k), Some(Val::F32(1.0)), "shut behind it");
         }
@@ -4071,6 +4436,36 @@ mod tests {
         assert_eq!(VAR_MS_RED, symbol("net_match_settings_red_score"));
         assert_eq!(VAR_MS_TIME, symbol("net_match_settings_round_time_in_seconds"));
         assert_eq!(VAR_ROUND_OVER, symbol("combat_cease_fire"));
+    }
+
+    /// Guards a map's own objective: beyond what the RULES screen can show, until a player changes it there.
+    #[test]
+    fn the_objective_plays_by_the_maps_file() {
+        use super::super::map_file::tests::combat_from_kits;
+        let file = combat_from_kits("mpl_own_capture_test", "capture", |json| {
+            let c = &mut json["places"]["capture"];
+            (c["lock_ms"], c["convert_ms"], c["points_to_win"], c["rounds_to_win"]) = (200_000.into(), 60_000.into(), 12.into(), 1.into());
+        });
+        let mut c = capture_map(LEVEL_DYSON);
+        c.follow_file(file.unwrap().map());
+        assert_eq!((c.lock_time(), c.capture_time(), c.rounds_to_win), (200.0, 60.0, 1));
+        c.set_private();
+        assert_eq!((c.lock_time(), c.capture_time(), c.unlock, c.capture_secs), (200.0, 60.0, 200, 59));
+        (0..20).for_each(|_| assert!(c.rules_press(PRESS_BLUE[0]).is_some()));
+        c.rules_press(PRESS_MINUTES[1]);
+        c.rules_press(PRESS_SECONDS[1]);
+        assert_eq!((c.lock_time(), c.capture_time(), c.start_score), (199.0, 58.0, [11, 0]), "the players' word");
+
+        let file = combat_from_kits("mpl_own_payload_test", "payload", |json| {
+            let t = &mut json["places"]["track"];
+            (t["accel_mps2"], t["back_after_ms"], t["back_factor"]) = (2.5.into(), 1_000.into(), 0.into());
+        });
+        let mut c = Combat::new(LEVEL_GAUSS, 1, Value::Null, Value::Null).unwrap();
+        c.follow_file(file.unwrap().map());
+        let p = c.payload.as_mut().unwrap();
+        p.dist = 5.0;
+        assert_eq!((p.pace.accel, p.pace.back_after), (2.5, 1.0));
+        assert_eq!(p.wanted_speed(2.0, 0, 1, 0.0, 1.25, 1.0), None, "never rolls back");
     }
 
     /// EchoCombat's RULES page 1 in a private capture match: starting points,

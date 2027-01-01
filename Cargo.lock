@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "echo-rust-server"
-version = "0.9.6"
+version = "0.10.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -377,6 +377,8 @@ dependencies = [
  "cbc",
  "clap",
  "dashmap",
+ "echo-script",
+ "echo_server_map",
  "flate2",
  "futures-util",
  "hex",
@@ -396,6 +398,21 @@ dependencies = [
  "ureq",
  "uuid",
  "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
+name = "echo-script"
+version = "0.1.0"
+
+[[package]]
+name = "echo_server_map"
+version = "0.2.0"
+dependencies = [
+ "echo-script",
+ "serde",
+ "serde_json",
+ "sha2",
  "zstd",
 ]
 

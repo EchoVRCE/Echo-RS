@@ -67,9 +67,13 @@
 
 use super::body::{self, Body, Shape, dot, len};
 use super::walls::Walls;
+use super::walls::doors::Surfaces;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[path = "loose.rs"]
+pub mod loose;
 
 const HEAD: usize = 24;
 const RECORD_BITS: usize = 284;
@@ -215,12 +219,12 @@ const LOBBY_REFLEXES: [(u64, u16, u64, u32); 2] = [
 /// the others' stands and hands kept the default gun. (The 2026-11-18
 /// recording's "area" triggers on 0xa8 and 0xb7 were slot 0's last two.)
 const STATION_HANDLE: u16 = 0x4e;
-const STATION_TAKEN_A: u64 = 0xfbc0_427a_c211_919e;
-const STATION_BACK_A: u64 = 0xfbc0_427a_c211_919f;
-const STATION_TAKEN_B: u64 = 0x635d_09de_ff71_64c0;
-const STATION_BACK_B: u64 = 0x635d_09de_ff71_64c1;
+pub const STATION_TAKEN_A: u64 = 0xfbc0_427a_c211_919e;
+pub const STATION_BACK_A: u64 = 0xfbc0_427a_c211_919f;
+pub const STATION_TAKEN_B: u64 = 0x635d_09de_ff71_64c0;
+pub const STATION_BACK_B: u64 = 0x635d_09de_ff71_64c1;
 include!("data/lobby_station_vars.rs");
-const ON_STAND: u32 = 0x3f80_0000;
+pub const ON_STAND: u32 = 0x3f80_0000;
 
 /// A lobby var whose high word is a per-level version: only its low word
 /// is ours (the ability station's and the gear stations').
@@ -516,6 +520,11 @@ pub fn set_generation(r: &mut Record, generation: u8) {
     set_field(r, 0, GEN_BITS, u32::from(generation));
 }
 
+/// The same for object `i` of a message, in its place.
+pub fn stamp(d: &mut [u8], i: usize, generation: u8) {
+    set_field(d, HEAD * 8 + i * RECORD_BITS, GEN_BITS, u32::from(generation));
+}
+
 /// Its touch generation.
 pub fn generation_of(r: &Record) -> u8 {
     field(r, 0, GEN_BITS) as u8
@@ -554,6 +563,12 @@ pub fn records(d: &[u8]) -> Vec<Record> {
             r
         })
         .collect()
+}
+
+/// The first record of a message (any owner) as a body.
+pub fn first_body(d: &[u8]) -> Option<Body> {
+    let record: &Record = d.get(HEAD..HEAD + RECORD_BYTES)?.try_into().ok()?;
+    Some(body_of(record))
 }
 
 /// Since when an object has stayed near a place, and how many of its owner's
@@ -707,7 +722,8 @@ impl Entry {
 
     /// A state its owner sent: where it can really be, and whether it is
     /// jammed (jittering on the spot at speed, in nobody's hand).
-    fn follow(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
+    fn follow<'a>(&mut self, walls: impl Into<Surfaces<'a>>, shape: &Shape, now: Instant) {
+        let walls = walls.into();
         let at = position(&self.record);
         let off = |a: [f64; 3]| (0..3).map(|k| (at[k] - a[k]).powi(2)).sum::<f64>().sqrt();
         if !self.through(walls) || off(self.clear) > LEAP {
@@ -728,15 +744,16 @@ impl Entry {
     }
 
     /// Its owner pushed it through a wall.
-    fn through(&self, walls: Option<&Walls>) -> bool {
-        walls.is_some_and(|w| w.blocked(self.clear.map(|x| x as f32), position(&self.record).map(|x| x as f32), 0.0))
+    fn through<'a>(&self, walls: impl Into<Surfaces<'a>>) -> bool {
+        walls.into().blocked(self.clear.map(|x| x as f32), position(&self.record).map(|x| x as f32), 0.0)
     }
 
     /// Just released: out of the wall it was let go of in, on the side it
     /// went in from, and at rest there; one that was jammed too. Left as it
     /// was, every game pushed it out of the wall and each of the server's
     /// states put it back in, loudly.
-    fn free(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
+    fn free<'a>(&mut self, walls: impl Into<Surfaces<'a>>, shape: &Shape, now: Instant) {
+        let walls = walls.into();
         let through = self.through(walls);
         if through {
             self.put_at(self.clear, now);
@@ -800,7 +817,8 @@ impl Entry {
 
     /// One step of a released object's flight: off the lobby's surfaces,
     /// then asleep where it stops.
-    fn fly(&mut self, walls: Option<&Walls>, shape: &Shape, now: Instant) {
+    fn fly<'a>(&mut self, walls: impl Into<Surfaces<'a>>, shape: &Shape, now: Instant) {
+        let walls = walls.into();
         if self.awake_until.is_some_and(|t| now >= t) {
             self.awake_until = None;
             set_bit(&mut self.record, ASLEEP, self.sim.is_none());
@@ -808,7 +826,7 @@ impl Entry {
         let Some((mut b, at)) = self.sim else { return };
         b.fly(walls, shape, now.saturating_duration_since(at).as_secs_f32());
         // Out through a gap in the lobby's collision: it would fly on for ever.
-        if walls.is_some_and(|w| !w.contains(b.p)) {
+        if !walls.contains(b.p) {
             tracing::debug!(entry = entry_of(&self.record), at = ?b.p, "lobby object left the lobby: back where it started");
             self.go_home(now);
             return;

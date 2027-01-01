@@ -26,6 +26,10 @@
 //! Distances are in the disc transform's units (millimetres).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+use super::goal::{Field, Goal, Throw};
+use super::session::{TEAM_BLUE, TEAM_ORANGE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stat {
@@ -117,9 +121,9 @@ impl ArenaExtra {
         self.last_speed = 0.0;
     }
 
-    /// One more server frame with the disc in their hand.
-    pub fn holding(&mut self) {
-        self.possession_run += 1;
+    /// `frames` more server frames with the disc in their hand.
+    pub fn holding(&mut self, frames: u32) {
+        self.possession_run += frames;
         self.longest_possession = self.longest_possession.max(self.possession_run);
     }
 }
@@ -177,27 +181,19 @@ pub const GOAL_RADIUS: i32 = 1_400;
 /// resource 8b5329ab0ac01796; the game's test is `ClassifyScoreZone`,
 /// echovr.exe 0x140911220, where the throw's release point is tested):
 /// zone 0 is a sphere of 8 m around a point 0.67 m behind each goal's
-/// middle, zone 1 one of 250 m (the rest of the arena), zone 2 none.
-/// Ours measured 7 m from where the disc crossed into the goal, so the
-/// 3-point line was not where the game draws it (VM 2026-12-19).
-/// By scoring team: blue scores in the goal at +z, orange at -z.
-pub const ZONE_CENTRE_MM: [[f32; 3]; 2] = [[0.0, 0.0, 36_708.0], [0.0, 44.0, -36_737.0]];
+/// middle (`goal::stock`), zone 1 one of 250 m (the rest of the arena),
+/// zone 2 none. Ours measured 7 m from where the disc crossed into the
+/// goal, so the 3-point line was not where the game draws it (VM
+/// 2026-12-19).
+///
 /// Zone 0's radius: inside it a goal is worth zone 0's points (2).
 pub const THREE_POINT_MM: f32 = 8_000.0;
 /// From this far out a goal is in zone 2 (the host's pick, 2026-12-05;
 /// native has no zone 2 in the arena).
 pub const ZONE_2_MM: f32 = 55_000.0;
 
-/// How far a throw released at `start` was from the zones' centre of the
-/// goal `scoring_team` scores in (metres): what `zone_of` takes.
-pub fn zone_distance(start: [i32; 3], scoring_team: u8) -> f32 {
-    let c = ZONE_CENTRE_MM[usize::from(scoring_team.min(1))];
-    let d = [start[0] as f32 - c[0], start[1] as f32 - c[1], start[2] as f32 - c[2]];
-    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 1000.0
-}
-
 /// The scoring zone of a goal thrown from `distance_m` from its goal's zone
-/// centre (`zone_distance`): 0 inside `THREE_POINT_MM`, 2 from `ZONE_2_MM`,
+/// centre (`Goal::throw_from`): 0 inside `THREE_POINT_MM`, 2 from `ZONE_2_MM`,
 /// else 1.
 pub fn zone_of(distance_m: f32) -> usize {
     let mm = distance_m * 1000.0;
@@ -261,15 +257,16 @@ struct Flight {
 }
 
 /// A clear (`clears`, the long_arm award): a throw released in the thrower's
-/// own half at least this far from centre (mm) that crosses centre before
+/// own half, at least this part of the way from centre to the own goal (12 m
+/// of the arena's 36), that crosses centre before
 /// anyone catches it, still at `CLEAR_MIN_SPEED`. A headbutt is no clear.
 /// Native's own rule is unrecorded.
-pub const CLEAR_FROM_MM: f32 = 12_000.0;
+const CLEAR_FROM: f32 = 1.0 / 3.0;
 /// A clear's speed where it crosses centre (m/s): a drifting disc is none.
 pub const CLEAR_MIN_SPEED: f32 = 5.0;
 /// A shot on goal that bounces off a surface within this much of the goal's
 /// plane came off the goal (its ring, or the wall around it).
-const POST_REACH_MM: i32 = 3_000;
+const POST_REACH_MM: f32 = 3_000.0;
 
 /// What the tracker reports about a goal.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,6 +285,8 @@ pub struct GoalInfo {
 
 #[derive(Clone, Default)]
 pub struct DiscTracker {
+    /// The map's own goals; None: the arena's.
+    pub field: Option<Arc<Field>>,
     hist: VecDeque<Sample>,
     owner: Option<(u16, u8)>,
     /// The previous owner, its team and when the current owner took over.
@@ -337,7 +336,6 @@ fn len(v: [f32; 3]) -> f32 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
-/// Blue attacks +depth (the goal detector: `blue_scored = depth > 0`).
 /// A thrown disc the defending team takes this close in front of its own
 /// goal (from the goal's plane, and from its axis), having come toward that
 /// goal, is a save even when the throw's last samples no longer point into
@@ -345,21 +343,19 @@ fn len(v: [f32; 3]) -> f32 {
 pub const SAVE_ZONE_DEPTH_MM: f32 = 8_000.0;
 pub const SAVE_ZONE_RADIUS_MM: f32 = 4_500.0;
 
-/// Whether `at` is in front of the goal `attacker` shoots at, inside the save zone.
-fn in_save_zone(at: [i32; 3], attacker: u8) -> bool {
-    let s = attack_sign(attacker);
-    let depth = GOAL_DEPTH as f32 - at[2] as f32 * s;
-    let off_axis = (at[0] as f32).hypot(at[1] as f32);
-    (-1_000.0..=SAVE_ZONE_DEPTH_MM).contains(&depth) && off_axis <= SAVE_ZONE_RADIUS_MM
-}
-
-fn attack_sign(team: u8) -> f32 {
-    if team == 0 { 1.0 } else { -1.0 }
-}
-
 impl DiscTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn field(&self) -> &Field {
+        self.field.as_deref().unwrap_or(Field::stock())
+    }
+
+    /// All it knows; what stays begins anew on the same map.
+    pub fn take(&mut self) -> DiscTracker {
+        let field = self.field.clone();
+        std::mem::replace(self, DiscTracker { field, ..DiscTracker::default() })
     }
 
     /// Forget everything (a goal, a relaunch: the server holds the disc).
@@ -381,6 +377,20 @@ impl DiscTracker {
         self.bumped.is_some_and(|(_, team, _)| team == scoring_team)
             && self.owner.is_some_and(|(_, team)| team != scoring_team)
             && self.flight.is_some_and(|f| f.hit)
+    }
+
+    /// Where nobody is on a side, as in a lobby, whoever had the disc last scores for `team`.
+    pub fn sides_with(&mut self, team: u8) {
+        if let Some((_, side)) = self.owner.as_mut().filter(|o| !matches!(o.1, TEAM_BLUE | TEAM_ORANGE)) {
+            *side = team;
+        }
+    }
+
+    /// Nothing the last sample found goes into anybody's statistics.
+    pub fn no_match(&mut self) {
+        self.credits.clear();
+        self.throw_speeds.clear();
+        self.long_passes.clear();
     }
 
     /// Who had the disc last, and their team.
@@ -416,7 +426,7 @@ impl DiscTracker {
     /// turn pushed it from (a bounce pushes the disc off what it hit; a turn
     /// in open air, a player's hand or body, has nothing there).
     fn at_a_surface(&self) -> bool {
-        let Some(w) = super::walls::of(super::msg::LEVEL_ARENA) else { return true };
+        let Some(w) = super::walls::of(self.field().walls) else { return true };
         let (Some(v0), Some(v1)) = (self.velocity(0), self.velocity(1)) else { return false };
         let into = sub_f(v1, v0);
         let l = len(into);
@@ -439,18 +449,7 @@ impl DiscTracker {
 
     /// Does the current straight line carry the disc into `team`'s target goal?
     fn heading_into_goal(&self, team: u8) -> bool {
-        let (Some(v), Some(last)) = (self.velocity(0), self.hist.back()) else { return false };
-        let sign = attack_sign(team);
-        if v[2] * sign <= 0.0 {
-            return false;
-        }
-        let plane = GOAL_DEPTH as f32 * sign;
-        let t = (plane - last.p[2] as f32) / v[2];
-        if t < 0.0 {
-            return false;
-        }
-        let (x, y) = (last.p[0] as f32 + v[0] * t, last.p[1] as f32 + v[1] * t);
-        x * x + y * y <= (GOAL_RADIUS as f32 * 1.1).powi(2)
+        self.velocity(0).zip(self.hist.back()).is_some_and(|(v, last)| self.field().on_goal(team, last.p, v))
     }
 
     /// A disc transform from the client the disc names as its owner.
@@ -510,6 +509,7 @@ impl DiscTracker {
         };
         // Only a turn at the arena's own surfaces is a bounce.
         let off_a_surface = turned && self.at_a_surface();
+        let near_goal = off_a_surface && self.field().near_target(team, p, POST_REACH_MM);
         if let Some(f) = self.flight.as_mut() {
             f.free = f.free.saturating_add(1);
             if turned && f.free > BOUNCE_AFTER {
@@ -522,7 +522,6 @@ impl DiscTracker {
                 f.hit = true;
             } else if turned && f.free > BOUNCE_AFTER && off_a_surface {
                 f.bounced = true;
-                let near_goal = self.hist.back().is_some_and(|s| s.p[2] as f32 * attack_sign(team) >= (GOAL_DEPTH - POST_REACH_MM) as f32);
                 if f.on_goal && !f.posted && f.thrower == owner && near_goal {
                     f.posted = true;
                     self.posts.push(owner);
@@ -543,15 +542,14 @@ impl DiscTracker {
             // moving at `CLEAR_MIN_SPEED`. Judging at the release called
             // every forward pass, flick and dropped disc in the own end.
             let v0 = self.velocity(0);
-            let z = self.hist.back().map_or(0.0, |s| s.p[2] as f32);
-            if let (Some(f), Some(v)) = (self.flight.as_mut(), v0)
+            if let (Some(f), Some(v)) = (self.flight, v0)
                 && f.thrower == owner
                 && !f.clear_judged
-                && z * attack_sign(team) >= 0.0
+                && self.field().upfield(team, p).is_some_and(|at| at >= 0.0)
             {
-                f.clear_judged = true;
-                let sign = attack_sign(team);
-                if !f.hit && -(f.start[2] as f32) * sign >= CLEAR_FROM_MM && v[2] * sign > 0.0 && len(v) >= CLEAR_MIN_SPEED {
+                let from = self.field().upfield(team, f.start).unwrap_or(0.0);
+                self.flight = Some(Flight { clear_judged: true, ..f });
+                if !f.hit && from <= -CLEAR_FROM && self.field().goes_upfield(team, v) && len(v) >= CLEAR_MIN_SPEED {
                     self.clears.push(owner);
                 }
             }
@@ -605,8 +603,7 @@ impl DiscTracker {
                 }
                 (true, None) => {}
                 (false, Some(f)) => {
-                    let toward = (at[2] as f32 - f.start[2] as f32) * attack_sign(from_team) > 0.0;
-                    let zone = !f.hit && toward && in_save_zone(at, from_team);
+                    let zone = !f.hit && self.field().in_save_zone(from_team, f.start, at);
                     let save = f.on_goal || zone;
                     tracing::debug!(thrower = from, taker = to, call = if save { "save" } else { "interception" }, on_goal = f.on_goal, save_zone = zone, from_m = ?f.start.map(|v| v / 1000), at_m = ?at.map(|v| v / 1000), "thrown disc taken by the other team");
                     if save {
@@ -634,30 +631,32 @@ impl DiscTracker {
         if self.flight.is_some() { None } else { self.owner() }
     }
 
-    /// A goal by the current owner, crossing at `at`, for `scoring_team`.
-    /// Credits the scorer's stats and returns what the score messages carry.
-    /// How far out a goal for `scoring_team` was thrown from, as the zones
-    /// measure it (`zone_distance`, metres). 0 for a slam dunk; `None` for an
-    /// own goal (no shot of the scoring team's).
-    pub fn shot_distance(&self, _at: [i32; 3], scoring_team: u8) -> Option<f32> {
+    /// How far out a shot of `scoring_team` into `goal` was thrown from, as
+    /// its zones measure it. 0 for a slam dunk; `None` for an own
+    /// goal (no shot of the scoring team's).
+    pub fn shot_from(&self, goal: &Goal, scoring_team: u8) -> Option<Throw> {
         let (scorer, team) = self.owner?;
         if self.bumper(scoring_team)
             && let Some((_, _, start)) = self.bumped
         {
-            return Some(zone_distance(self.held_at.unwrap_or(start), scoring_team));
+            return Some(goal.throw_from(self.held_at.unwrap_or(start)));
         }
         if team != scoring_team {
             return None;
         }
-        Some(self.flight.filter(|f| f.thrower == scorer).map_or(0.0, |f| zone_distance(self.held_at.unwrap_or(f.start), scoring_team)))
+        let flight = self.flight.filter(|f| f.thrower == scorer);
+        Some(flight.map_or_else(|| goal.from_inside(), |f| goal.throw_from(self.held_at.unwrap_or(f.start))))
     }
 
-    pub fn goal(&mut self, t_us: u64, at: [i32; 3], scoring_team: u8, sc: &super::balance::Scoring) -> GoalInfo {
+    /// A shot by the current owner into `goal`, crossing at `at`, for
+    /// `scoring_team`. Credits the scorer's stats and returns what the score
+    /// messages carry.
+    pub fn goal(&mut self, t_us: u64, at: [i32; 3], goal: &Goal, scoring_team: u8, sc: &super::balance::Scoring) -> GoalInfo {
         let speed = self.velocity(0).map(len).unwrap_or(0.0);
-        let pts = |d: f32| sc.points(d).unwrap_or(sc.zone_points[super::stats::zone_of(d)]);
+        let pts = |from: Throw| sc.points(from.distance_m, from.zone).unwrap_or(sc.zone_points[from.zone]);
         // A slam dunk (the disc still in a hand) has no disc speed and no
         // distance: the hand's own speed is not the disc's.
-        let mut info = GoalInfo { points: pts(0.0), goal_type: GOAL_SLAM_DUNK, assister: None, scorer: None, speed: 0.0, distance: 0.0 };
+        let mut info = GoalInfo { points: pts(goal.from_inside()), goal_type: GOAL_SLAM_DUNK, assister: None, scorer: None, speed: 0.0, distance: 0.0 };
         let Some((scorer, team)) = self.owner else { return info };
         if self.bumper(scoring_team)
             && let Some((thrower, _, start)) = self.bumped
@@ -667,9 +666,9 @@ impl DiscTracker {
             let start = self.held_at.unwrap_or(start);
             info.speed = speed;
             info.distance = len(sub(at, start)) / 1000.0;
-            let zd = zone_distance(start, scoring_team);
-            let long = zone_of(zd) > 0;
-            info.points = pts(zd);
+            let from = goal.throw_from(start);
+            let long = from.zone > 0;
+            info.points = pts(from);
             info.goal_type = if long { GOAL_LONG_BUMPER_SHOT } else { GOAL_BUMPER_SHOT };
             info.scorer = Some(thrower);
             self.credits.push((thrower, Stat::ShotsOnGoal));
@@ -679,17 +678,26 @@ impl DiscTracker {
             }
             return info;
         }
+        let flight = self.flight.filter(|f| f.thrower == scorer);
         if team != scoring_team {
+            // An own goal: the team scores, nobody is credited. The original (`CR15FlagBaseCS::Score`, `OnBaseEnter`)
+            // takes points, speed and distance from the throw all the same.
             info.goal_type = GOAL_SELF;
-            return info; // an own goal: the team scores, nobody is credited
+            if let Some(f) = flight {
+                let start = self.held_at.unwrap_or(f.start);
+                info.speed = speed;
+                info.distance = len(sub(at, start)) / 1000.0;
+                info.points = pts(goal.throw_from(start));
+            }
+            return info;
         }
-        if let Some(f) = self.flight.filter(|f| f.thrower == scorer) {
+        if let Some(f) = flight {
             let start = self.held_at.unwrap_or(f.start);
             info.speed = speed;
             info.distance = len(sub(at, start)) / 1000.0;
-            let zd = zone_distance(start, scoring_team);
-            let long = zone_of(zd) > 0;
-            info.points = pts(zd);
+            let from = goal.throw_from(start);
+            let long = from.zone > 0;
+            info.points = pts(from);
             // Native's list: slam dunk, inside, long, bounce, long bounce,
             // headbutt, long headbutt (bumper shots need the level: not told apart).
             info.goal_type = match (f.hit, f.bounced, long) {
@@ -817,7 +825,7 @@ mod tests {
             ts += if i % 2 == 0 { 10_000 } else { 12_500 };
             cs = cs.wrapping_add(11_000);
         }
-        let g = t.goal(ts, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(ts, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!(g.points, 3, "{g:?}");
         assert!((g.distance - 12.0).abs() < 0.5, "{}", g.distance);
     }
@@ -842,7 +850,7 @@ mod tests {
         let mut t = DiscTracker::new();
         let ts = hold(&mut t, 0, 0, 0, [400, 3650, 27700], 10);
         let (ts, _) = fly(&mut t, ts, 0, 0, [418, 3652, 27732], [-10, -30, 80], 60);
-        let g = t.goal(ts, [-378, 672, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(ts, [-378, 672, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (3, GOAL_LONG_SHOT));
         assert!((g.distance - 8.8).abs() < 0.3, "{}", g.distance);
         let pts = t.credits.iter().filter(|c| c.1 == Stat::Points).count();
@@ -867,30 +875,16 @@ mod tests {
         let mut t = DiscTracker::new();
         let ts = hold(&mut t, 0, 1, 0, [0, 0, -24_000], 10);
         let (ts, _) = fly(&mut t, ts, 1, 0, [0, 0, -24_000], [0, 0, 1_000], 60);
-        let g = t.goal(ts, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(ts, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert!(g.distance >= 55.0, "{g:?}");
         assert_eq!((g.points, g.goal_type), (crate::engine::msg::arena_public().zone_points[2], GOAL_LONG_SHOT), "{g:?}");
-    }
-
-    /// The arena's own sphere (8 m around a point 0.67 m behind the goal):
-    /// released 7.5 m out from the goal's mouth is 8.2 m from it, a 3; one
-    /// released 7.5 m out but well off to the side of the orange goal too;
-    /// 7 m straight out from the mouth is 7.7 m from it, a 2 (ours had 7
-    /// m from the mouth as the line).
-    #[test]
-    fn zones_are_the_arena_s_spheres() {
-        assert!((zone_distance([0, 0, 36_000 - 7_500], 0) - 8.208).abs() < 0.01);
-        assert_eq!(zone_of(zone_distance([0, 0, 36_000 - 7_500], 0)), 1);
-        assert_eq!(zone_of(zone_distance([0, 0, 36_000 - 7_000], 0)), 0);
-        assert_eq!(zone_of(zone_distance([0, 44, -36_000 + 7_000], 1)), 0, "orange's goal at -z");
-        assert_eq!(zone_of(zone_distance([0, 0, 36_000 - 7_000], 1)), 2, "orange's zone is around the other goal");
     }
 
     #[test]
     fn carried_in_is_two_points() {
         let mut t = DiscTracker::new();
         hold(&mut t, 0, 0, 0, [0, 0, 35_500], 20);
-        let g = t.goal(1_000 * MS, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(1_000 * MS, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (2, GOAL_SLAM_DUNK));
     }
 
@@ -900,7 +894,7 @@ mod tests {
         let ts = hold(&mut t, 0, 1, 0, [0, 0, 10_000], 10);
         let (ts, p) = fly(&mut t, ts, 1, 0, [0, 0, 10_000], [0, 100, 0], 10);
         let ts = hold(&mut t, ts, 2, 0, p, 10);
-        t.goal(ts, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        t.goal(ts, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert!(t.credits.contains(&(1, Stat::Passes)));
         assert!(t.credits.contains(&(2, Stat::Catches)));
         assert!(t.credits.contains(&(1, Stat::Assists)));
@@ -1002,8 +996,24 @@ mod tests {
     fn own_goal_credits_nobody() {
         let mut t = DiscTracker::new();
         hold(&mut t, 0, 5, 1, [0, 0, 35_000], 10);
-        t.goal(1_000 * MS, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        t.goal(1_000 * MS, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert!(t.credits.is_empty());
+    }
+
+    /// Bug: an own goal was 2 points from anywhere, at 0 m/s from 0 m.
+    #[test]
+    fn an_own_goal_counts_by_the_throw() {
+        for (from, points) in [(20_000, 3), (31_000, 2)] {
+            let mut t = DiscTracker::new();
+            hold(&mut t, 0, 5, 1, [0, 0, from], 10);
+            let steps = (36_000 - from) as usize / 500;
+            let (now, at) = fly(&mut t, 330 * MS, 5, 1, [0, 0, from], [0, 0, 500], steps);
+            t.credits.clear();
+            let goal = t.goal(now, at, &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
+            assert_eq!((goal.points, goal.goal_type, goal.scorer), (points, GOAL_SELF, None));
+            assert!(goal.speed > 14.0 && (goal.distance - (at[2] - from) as f32 / 1000.0).abs() < 0.6, "{goal:?}");
+            assert!(t.credits.is_empty());
+        }
     }
 }
 
@@ -1023,7 +1033,7 @@ mod held_tests {
         for i in 20..60u64 {
             t.sample(i * 16_000, None, 0, 0, [0, 0, 27_800 + (i as i32 - 20) * 60], Some(false), true);
         }
-        let g = t.goal(1_000_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(1_000_000, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (3, GOAL_LONG_HEADBUTT), "{g:?}");
         assert!((g.distance - 9.0).abs() < 0.1, "{g:?}");
     }
@@ -1044,8 +1054,9 @@ mod held_tests {
                     t.sample(i * 16_000, None, header, 0, [0, 0, 34_000 + (i as i32 - 20) * 100], Some(false), true);
                 }
                 let at = [0, 0, 36_000];
-                assert_eq!(zone_of(t.shot_distance(at, 0).unwrap()), usize::from(want.0 == 3));
-                let g = t.goal(700_000, at, 0, &super::super::balance::Scoring::default());
+                let into = &super::super::goal::stock()[1];
+                assert_eq!(t.shot_from(into, 0).unwrap().zone, usize::from(want.0 == 3));
+                let g = t.goal(700_000, at, into, 0, &super::super::balance::Scoring::default());
                 assert_eq!((g.points, g.goal_type), want, "headbutted by {header}, thrown at {from}: {g:?}");
             }
         }
@@ -1065,7 +1076,7 @@ mod held_tests {
             t.sample(i * 16_000, None, 5, 1, [0, 0, 33_200 + (i as i32 - 20) * 100], Some(false), true);
         }
         assert!(t.bumper(0) && !t.bumper(1));
-        let g = t.goal(700_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(700_000, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type, g.scorer), (2, GOAL_BUMPER_SHOT, Some(1)), "{g:?}");
         assert!((g.distance - 4.0).abs() < 0.1 && g.speed > 5.0, "{g:?}");
         assert!(t.credits.contains(&(1, Stat::Goals)) && !t.credits.contains(&(5, Stat::Goals)));
@@ -1079,7 +1090,7 @@ mod held_tests {
         t.sample(400_000, None, 5, 1, [0, 0, 33_200], Some(true), false);
         t.sample(416_000, None, 5, 1, [0, 0, 33_300], Some(true), false);
         assert!(!t.bumper(0));
-        assert_eq!(t.goal(700_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default()).goal_type, GOAL_SELF);
+        assert_eq!(t.goal(700_000, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default()).goal_type, GOAL_SELF);
     }
 
     #[test]
@@ -1093,7 +1104,7 @@ mod held_tests {
         for i in 1..30u64 {
             t.sample((5 + i) * 8_000, None, 0, 0, [160, 0, 33_000 + i as i32 * 80], Some(false), false);
         }
-        let g = t.goal(400_000, [160, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(400_000, [160, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (2, GOAL_INSIDE_SHOT), "{g:?}");
     }
 
@@ -1157,7 +1168,7 @@ mod held_tests {
             for i in 20..40u64 {
                 t.sample(i * 16_000, None, 0, 0, [x0 + 1_520 - (i as i32 - 19) * 80, 0, 25_380 + (i as i32 - 19) * 20], Some(false), false);
             }
-            t.goal(700_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default())
+            t.goal(700_000, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default())
         };
         // Turned 10 cm from the wall: off it.
         let g = throw(14_400);
@@ -1186,7 +1197,7 @@ mod held_tests {
         for i in 0..40u64 {
             t.sample(i * 16_000, None, 0, 0, [0, 0, 20_000 + i as i32 * 128], Some(true), false);
         }
-        let g = t.goal(700_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(700_000, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (2, GOAL_SLAM_DUNK));
         // However fast the hand: no disc speed, no distance.
         assert_eq!((g.speed, g.distance), (0.0, 0.0));
@@ -1199,7 +1210,7 @@ mod held_tests {
         for i in 1..40u64 {
             t.sample(i * 16_000, None, 0, 0, [0, 0, 20_000 + i as i32 * 200], Some(false), false);
         }
-        let g = t.goal(700_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
+        let g = t.goal(700_000, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (3, GOAL_LONG_SHOT));
     }
 }

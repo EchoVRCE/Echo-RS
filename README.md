@@ -2,6 +2,8 @@
 
 A standalone Echo VR server written entirely in Rust. You do not need a copy of Echo VR or `echovr.exe -server` to host matches.
 
+It can also host custom maps and game modes, from a folder of yours or from the community's list: [CUSTOM_MAPS_DEV.md](CUSTOM_MAPS_DEV.md) (beta). The list is on by default; `--maps-cdn off` turns it off.
+
 One process runs:
 
 - **Central services**: login, config, matching, transaction and the HTTP API, all on one port. The client connects to these.
@@ -27,7 +29,7 @@ cd echo-rust-server
 cargo build --release
 ```
 
-Run the tests with `cargo test`.
+Run the tests with `cargo test --workspace`; without `--workspace` those in `crates` are left out.
 
 ## Run (built-in services)
 
@@ -60,6 +62,15 @@ Firewall: open TCP 7777 and UDP 6792 to 6792+max-instances.
 | `--moderators` / `ERS_MODERATORS` | none | comma-separated player ids allowed the moderator team and `-moderateuser` into private or locked lobbies |
 | `--fleet-token` / `ERS_FLEET_TOKEN` | none | secret that game servers on other machines need to register at `/fleet`; without it only this machine can |
 | `--drive` / `ERS_DRIVE` | `tick` | what runs a game server's timed work: `tick` is a 10 ms service pass; `event` drops it, runs the state checks with each server frame and wakes resends, gear timers, map switches and the match end at their own deadlines |
+| `--maps` / `ERS_MAPS` | none | host custom maps from this folder's map files (`<level>.server.json`, written by the map's editor; see `crates/echo-server-map/FORMAT.md`). Files that can't be used are named in the log |
+| `--maps-cdn` / `ERS_MAPS_CDN` | the players' list | where maps come from by themselves: the list EVR-Runtime gives the players their maps from, of which only the server files are loaded, also while the server runs. The first start waits for them, up to 20 seconds; later ones 5 seconds at most. **On by default**; `off` turns it off, another `https://` address takes the place of the list. Also `maps_cdn=` under `[server]` in `echocombat.ini`; see `crates/echo-server-map/CDN.md` |
+| `ECHO_NO_CDN` (env only) | not set | set to anything but `0`: maps are only loaded from an address on this machine (`http://127.0.0.1`), so by default from nowhere. For tests |
+| `--stock-map` / `ERS_STOCK_MAP` | none | let one map file change a stock level, by the file's SHA-256: `mpl_arena_a=<64 hex digits>`, comma-separated. While EchoCombat is on (`--no-veilnet` turns it off), private matches on the four stock combat levels stay on the server's own rules, which EchoCombat's RULES page changes |
+| `--match-map` / `ERS_MATCH_MAP` | none | every arena or combat match opens on this map, whatever the player picks (built-in backend) |
+| `--lobby-map` / `ERS_LOBBY_MAP` | none | every social lobby opens on this custom map (built-in backend) |
+| `--loading-limit` / `ERS_LOADING_LIMIT` | off | remove a player whose game hasn't finished loading a custom map after this many seconds (60 or more) |
+| `--custom-map-rewards` / `ERS_CUSTOM_MAP_REWARDS` | off | matches on custom maps count for the players' accounts too |
+| `--script-times` / `ERS_SCRIPT_TIMES` | off | log once a second what each match's map scripts took in a frame |
 | `--log` / `ERS_LOG` | `info` | tracing filter (`info,echo_rust_server::engine=debug` for engine detail) |
 
 ### Accounts and resources
